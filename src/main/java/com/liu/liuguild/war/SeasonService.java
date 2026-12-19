@@ -19,6 +19,10 @@ public final class SeasonService implements GuildModule, Listener {
     private final SeasonRepository repo;
     private final java.util.concurrent.ExecutorService io = java.util.concurrent.Executors.newSingleThreadExecutor();
     private final Set<String> seen = new HashSet<>();
+    /** 报名窗口内待写入的本地报名（赛事 → 玩家 → 报名记录）：被旧赛事返程占用的玩家留到下个 tick 重试。 */
+    private final Map<String, LinkedHashMap<UUID, SeasonRepository.Entry>> pendingRegistrations = new HashMap<>();
+    /** 已提交到串行 IO 队列、结果尚未回到主线程的赛事，避免同一轮询周期重复提交整批报名。 */
+    private final Set<String> registrationSubmitting = new HashSet<>();
     private final Map<UUID, KitService.Snapshot> snapshots = new HashMap<>();
     private final Map<UUID, SeasonRepository.Entry> participants = new LinkedHashMap<>();
     private final Set<UUID> capturedOnce = new HashSet<>();
@@ -187,7 +191,8 @@ public final class SeasonService implements GuildModule, Listener {
 
     private void tick() {
         if(!running) return;
-        long pollInterval = current == null ? 5000L : 1000L;
+        // 报名窗口内有待重试的报名时保持 1 秒轮询，旧赛事返程一完成就能尽快补报名。
+        long pollInterval = current == null && pendingRegistrations.isEmpty() ? 5000L : 1000L;
         long nowMs = System.currentTimeMillis();
         // 返程等待期的临时无敌必须有兜底期限：返程失败/跨服传送不可用时也不能一直无敌。
         sweepInvulnerability(nowMs);
@@ -227,6 +232,9 @@ public final class SeasonService implements GuildModule, Listener {
                     plugin.sync(() -> {
                         polling=false;
                         if(!running) return;
+                        Set<String> activeEvents=new HashSet<>();
+                        for(var event:events) activeEvents.add(event.id());
+                        pendingRegistrations.keySet().removeIf(id -> !activeEvents.contains(id));
                         if(current!=null && hosted!=null && current.id().equals(hosted.id())
                                 && ("CANCELLED".equals(hosted.state()) || "FINISHED".equals(hosted.state()))) finish(true);
                         for(var event:events) if(entries.containsKey(event.id())) process(event,entries.get(event.id()));
@@ -255,7 +263,12 @@ public final class SeasonService implements GuildModule, Listener {
         }
     }
     private void process(SeasonRepository.Event event,List<SeasonRepository.Entry> entries) {
-        if("REGISTERING".equals(event.state()) && seen.add(event.id())) registerLocal(event);
+        if("REGISTERING".equals(event.state())) {
+            if(seen.add(event.id())) registerLocal(event);
+            else retryRegistrations(event.id());
+        } else {
+            pendingRegistrations.remove(event.id());
+        }
         if(plugin.war().isHostServer(event.host())) {
             if(current==null && "REGISTERING".equals(event.state())) {
                 if(plugin.war().currentWar()!=null) { cancelAsync(event.id()); return; }
@@ -337,11 +350,47 @@ public final class SeasonService implements GuildModule, Listener {
                 p.sendMessage("§6[工会赛季] §e已报名混战，正在等待参赛名单汇总。");
             }
         }
+        Map<UUID,SeasonRepository.Entry> pending=pendingRegistrations.computeIfAbsent(event.id(),k -> new LinkedHashMap<>());
+        for(var entry:registrations) pending.putIfAbsent(entry.player(),entry);
+        retryRegistrations(event.id());
+    }
+    /**
+     * 把待报名玩家写入数据库。
+     *
+     * <p>同一赛事已报过名的玩家由仓储层幂等忽略（重启/重载/跨服后的重复扫描不再是主键冲突）。
+     * 仍被上一场已终态赛事占用（旧赛事还没完成返程）的玩家保留下来，下个 tick 再试；
+     * 被另一场进行中赛事占用的玩家本场不报名。</p>
+     */
+    private void retryRegistrations(String eventId) {
+        LinkedHashMap<UUID,SeasonRepository.Entry> pending=pendingRegistrations.get(eventId);
+        if(pending==null || pending.isEmpty()) { pendingRegistrations.remove(eventId); return; }
+        pending.keySet().removeIf(id -> Bukkit.getPlayer(id)==null);
+        if(pending.isEmpty()) { pendingRegistrations.remove(eventId); return; }
+        if(!registrationSubmitting.add(eventId)) return;
+        List<SeasonRepository.Entry> batch=new ArrayList<>(pending.values());
         submit(() -> {
-            for(var entry:registrations) try {
-                if(plugin.war().isQueued(entry.guild())) continue;
-                repo.enter(entry);
-            } catch(Exception e) { failure(e); }
+            Set<UUID> done=new HashSet<>();
+            for(var entry:batch) {
+                try {
+                    if(plugin.war().isQueued(entry.guild())) { done.add(entry.player()); continue; }
+                    repo.enter(entry);
+                    done.add(entry.player());
+                } catch(SeasonRepository.PlayerBusyException busy) {
+                    if("FINISHED".equals(busy.eventState()) || "CANCELLED".equals(busy.eventState())) continue;
+                    done.add(entry.player());
+                } catch(Exception e) {
+                    failure(e);
+                    done.add(entry.player());
+                }
+            }
+            plugin.sync(() -> {
+                registrationSubmitting.remove(eventId);
+                var waiting=pendingRegistrations.get(eventId);
+                if(waiting!=null) {
+                    for(UUID id:done) waiting.remove(id);
+                    if(waiting.isEmpty()) pendingRegistrations.remove(eventId);
+                }
+            });
         });
     }
     private void transfer(Player player,String host) {

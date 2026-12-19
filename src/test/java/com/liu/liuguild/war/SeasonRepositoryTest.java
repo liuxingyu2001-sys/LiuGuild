@@ -55,6 +55,44 @@ class SeasonRepositoryTest {
         assertTrue(repo.pendingReturns().isEmpty());
         repo.enter(new SeasonRepository.Entry("two",uuid,"g","99","world",1,2,3,45,6,"REGISTERED"));
     }
+    @Test void sameEventReRegistrationIsIdempotent() throws Exception {
+        repo.create(event("one")); UUID uuid=UUID.randomUUID();
+        var first=new SeasonRepository.Entry("one",uuid,"g","99","world",1,2,3,45,6,"REGISTERED");
+        repo.enter(first);
+        // 插件重启/重载或跨服转移后再次扫描到同一玩家：不能主键冲突，也不能覆盖第一次留下的出发地记录
+        assertDoesNotThrow(() -> repo.enter(new SeasonRepository.Entry("one",uuid,"g","fb","other",9,9,9,0,0,"REGISTERED")));
+        assertEquals(List.of(first),repo.entries("one"));
+        // 同一玩家仍占着本赛事：另一个赛事不能同时报名
+        repo.create(new SeasonRepository.Event("two","season","fb","REGISTERING",1000,100));
+        assertThrows(java.sql.SQLException.class, () -> repo.enter(new SeasonRepository.Entry("two",uuid,"g","99","world",1,2,3,45,6,"REGISTERED")));
+    }
+    @Test void nextSeasonRetriesAfterTerminalEventFinishUntilReturned() throws Exception {
+        repo.create(event("one")); UUID uuid=UUID.randomUUID();
+        repo.enter(new SeasonRepository.Entry("one",uuid,"g","99","world",1,2,3,45,6,"ADMITTED"));
+        repo.entryState("one",uuid,"LEFT");
+        repo.finish("one",List.of(),Map.of(),false);
+        repo.create(new SeasonRepository.Event("two","season","fb","REGISTERING",1000,100));
+        // 旧赛季已结算但该玩家还没完成返程：占用仍在，报名方要知道是“终态待返程”而不是永远失败
+        var busy=assertThrows(SeasonRepository.PlayerBusyException.class,
+                () -> repo.enter(new SeasonRepository.Entry("two",uuid,"g","fb","world",4,5,6,0,0,"REGISTERED")));
+        assertEquals("one",busy.eventId());
+        assertEquals("FINISHED",busy.eventState());
+        assertEquals(1,repo.pendingReturns().size(),"旧名单仍应进入返程队列");
+        repo.entryState("one",uuid,"RETURNED");
+        assertDoesNotThrow(() -> repo.enter(new SeasonRepository.Entry("two",uuid,"g","fb","world",4,5,6,0,0,"REGISTERED")));
+        assertEquals(1,repo.entries("two").size());
+    }
+    @Test void orphanReservationIsReleasedInsteadOfBlockingForever() throws Exception {
+        repo.create(event("one")); UUID uuid=UUID.randomUUID();
+        repo.enter(new SeasonRepository.Entry("one",uuid,"g","99","world",1,2,3,45,6,"REGISTERED"));
+        // 模拟手工删除赛事行而 players 占用行残留：新赛事必须能释放死占用并正常报名
+        try(var c=db.source().getConnection(); var p=c.prepareStatement("DELETE FROM `"+db.t("season_events")+"` WHERE id=?")) {
+            p.setString(1,"one"); assertEquals(1,p.executeUpdate());
+        }
+        repo.create(new SeasonRepository.Event("two","season","fb","REGISTERING",1000,100));
+        assertDoesNotThrow(() -> repo.enter(new SeasonRepository.Entry("two",uuid,"g","fb","world",4,5,6,0,0,"REGISTERED")));
+        assertEquals(1,repo.entries("two").size());
+    }
     @Test void failedRewardWriteRollsBackWholeSettlement() throws Exception {
         repo.create(event("one"));
         var duplicate=List.of(new SeasonBattle.Standing("g",1,2,0,1),new SeasonBattle.Standing("g",1,2,0,1));

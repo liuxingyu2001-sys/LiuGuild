@@ -1,6 +1,7 @@
 package com.liu.liuguild.war;
 
 import com.liu.liuguild.db.Database;
+import com.liu.liuguild.db.GuildRepository;
 import java.sql.*;
 import java.util.*;
 
@@ -66,7 +67,55 @@ public final class SeasonRepository {
             p.setLong(1,System.currentTimeMillis()); p.setString(2,id); p.executeUpdate();
         }
     }
+    /** 玩家仍被另一场赛事占用（players 主键）。占用赛事已终态时，调用方可等返程完成后再重试。 */
+    public static final class PlayerBusyException extends SQLException {
+        private final String eventId;
+        private final String eventState;
+        public PlayerBusyException(String eventId, String eventState) {
+            super("玩家仍被赛事占用: " + eventId + " (" + eventState + ")");
+            this.eventId = eventId;
+            this.eventState = eventState;
+        }
+        public String eventId() { return eventId; }
+        public String eventState() { return eventState; }
+    }
+    /**
+     * 报名写入（玩家跨赛事互斥）。
+     *
+     * <p>同一赛事同一玩家重复调用幂等：插件重启/重载后会再次扫描本地在线成员，报名窗口内跨服转移后
+     * 新到子服也可能再次扫描，不能把这些重复扫描报成主键冲突，更不能覆盖第一次报名留下的出发地记录。</p>
+     *
+     * <p>玩家被别的赛事占用：仍在进行（REGISTERING/PREPARING/RUNNING）则抛 {@link PlayerBusyException}
+     * 拒绝；旧赛事已终态但返程尚未完成也抛该异常，由调用方在本场报名窗口内延后重试。若占用指向已不存在的
+     * 赛事或已 RETURNED 的名单（孤儿占用），释放后继续报名。</p>
+     */
     public void enter(Entry e) throws SQLException {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            String owner = reservationEvent(e.player());
+            if (owner != null) {
+                if (owner.equals(e.event())) {
+                    Entry existing = entry(e.event(), e.player());
+                    if (existing != null && !"RETURNED".equals(existing.state())) return;
+                    releaseReservation(e.player(), owner);
+                    continue;
+                }
+                Entry previous = entry(owner, e.player());
+                Event blocking = event(owner);
+                if (previous == null || "RETURNED".equals(previous.state()) || blocking == null) {
+                    releaseReservation(e.player(), owner);
+                    continue;
+                }
+                throw new PlayerBusyException(blocking.id(), blocking.state());
+            }
+            try { insertEntry(e); return; }
+            catch (SQLException ex) {
+                // 两个子服同时报名同一玩家：PRIMARY KEY 兜底，回到循环按实际占用重新判定（幂等或拒绝）。
+                if (!GuildRepository.isDuplicateKey(ex)) throw ex;
+            }
+        }
+        throw new SQLException("赛季报名并发冲突，请稍后重试: " + e.event() + " / " + e.player());
+    }
+    private void insertEntry(Entry e) throws SQLException {
         try(var c=db.source().getConnection()) {
             c.setAutoCommit(false);
             try {
@@ -80,6 +129,27 @@ public final class SeasonRepository {
                 }
                 c.commit();
             } catch(Exception ex) { c.rollback(); throw ex; }
+        }
+    }
+    private String reservationEvent(UUID player) throws SQLException {
+        try(var c=db.source().getConnection(); var p=c.prepareStatement("SELECT event_id FROM " + t("players") + " WHERE player=?")) {
+            p.setString(1,player.toString());
+            try(var r=p.executeQuery()) { return r.next()?r.getString(1):null; }
+        }
+    }
+    /** 释放指向已不存在赛事/已 RETURNED 名单的孤儿占用，并同步把旧名单标成终态。 */
+    private void releaseReservation(UUID player, String eventId) throws SQLException {
+        try(var c=db.source().getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                try(var p=c.prepareStatement("DELETE FROM " + t("players") + " WHERE player=? AND event_id=?")) {
+                    p.setString(1,player.toString()); p.setString(2,eventId); p.executeUpdate();
+                }
+                try(var p=c.prepareStatement("UPDATE " + t("entries") + " SET state='RETURNED' WHERE event_id=? AND player=?")) {
+                    p.setString(1,eventId); p.setString(2,player.toString()); p.executeUpdate();
+                }
+                c.commit();
+            } catch(SQLException ex) { c.rollback(); throw ex; }
         }
     }
     public List<Entry> entries(String event) throws SQLException {

@@ -111,4 +111,18 @@ class SeasonServiceGuardTest {
         // 旧实现只把“恢复托管后解除”当作兜底，返程失败就会永久无敌；不能再出现这种裸调用写法。
         assertFalse(season.contains("plugin.syncDelayed(() -> { if(p.isOnline() && !restricted(entry.player())) p.setInvulnerable(false); },20);"));
     }
+
+    @Test
+    void registrationIsIdempotentAndRetriesAfterPreviousSeasonReturn() throws Exception {
+        String season = Files.readString(Path.of("src/main/java/com/liu/liuguild/war/SeasonService.java"));
+        // 同一赛事的重复扫描由仓储层幂等处理；被旧赛事终态占用（尚未返程）的报名要留待下个 tick 重试。
+        assertTrue(season.contains("pendingRegistrations"));
+        assertTrue(season.contains("retryRegistrations(event.id())"));
+        assertTrue(season.contains("SeasonRepository.PlayerBusyException"));
+        assertTrue(season.contains("if(seen.add(event.id())) registerLocal(event);"));
+        String repo = Files.readString(Path.of("src/main/java/com/liu/liuguild/war/SeasonRepository.java"));
+        assertTrue(repo.contains("public static final class PlayerBusyException extends SQLException"));
+        assertTrue(repo.contains("reservationEvent(e.player())"));
+        assertTrue(repo.contains("GuildRepository.isDuplicateKey(ex)"));
+    }
 }
