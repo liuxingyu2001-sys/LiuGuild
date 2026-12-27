@@ -42,10 +42,12 @@ public final class GuildListener implements GuildModule, Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
+        plugin.war().beginLoginCheck(player);
         // 探测本服在代理里的登记名（用于工会战承办服判断与跨服传送）。
         plugin.bus().transfer().detect(player);
         plugin.bus().presence(player.getUniqueId(), player.getName());
         plugin.syncDelayed(() -> {
+            if (!player.isOnline()) return;
             plugin.war().onPlayerJoinServer(player);
             plugin.war().notifyAcceptWindow(player);
             // 先给自动重连留出 Redis/传送时间，再处理托管恢复，避免把重连玩家送回出发地。

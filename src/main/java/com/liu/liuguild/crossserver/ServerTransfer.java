@@ -120,9 +120,14 @@ public final class ServerTransfer implements PluginMessageListener {
         }
         try {
             ByteArrayDataOutput out = ByteStreams.newDataOutput();
+            if (!player.isOnline()) return false;
             out.writeUTF("Connect");
             out.writeUTF(targetServer);
-            player.sendPluginMessage(plugin, CHANNEL, out.toByteArray());
+            Runnable send = () -> player.sendPluginMessage(plugin, CHANNEL, out.toByteArray());
+            if (plugin instanceof com.liu.liuguild.LiuGuild guild) {
+                return guild.battles().dispatch(player.getUniqueId(), send);
+            }
+            send.run();
             return true;
         } catch (Throwable t) {
             plugin.getLogger().warning("跨服传送失败(" + player.getName() + " -> " + targetServer + "): " + t.getMessage());

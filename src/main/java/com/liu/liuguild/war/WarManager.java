@@ -15,6 +15,7 @@ import com.liu.liuguild.util.NumberUtil;
 import com.liu.liuguild.util.TimeUtil;
 import com.liu.liuguild.util.WorldResolver;
 import com.liu.liuguild.crossserver.CrossServerBus;
+import com.liu.liuguild.crossserver.CrossServerBus.Route;
 import com.liu.liuguild.crossserver.ServerTransfer;
 import com.liu.liudungeon.api.CreateOptions.ChunkPosition;
 import com.liu.liuguild.hook.ArenaWorld;
@@ -84,6 +85,8 @@ public final class WarManager implements GuildModule {
     private final Map<UUID, String> sideOf = new ConcurrentHashMap<>();
     private final Set<UUID> capturing = ConcurrentHashMap.newKeySet();
     private final Map<UUID, KitService.Snapshot> localSnap = new ConcurrentHashMap<>();
+    private record EscrowKey(String warId, long createdAt) {}
+    private final Map<UUID, EscrowKey> escrowKeys = new ConcurrentHashMap<>();
     private final Map<UUID, UUID> sparrowSnap = new ConcurrentHashMap<>();
     private final Set<UUID> spectators = ConcurrentHashMap.newKeySet();
     private final Map<UUID, Integer> livesRemaining = new ConcurrentHashMap<>();
@@ -100,6 +103,7 @@ public final class WarManager implements GuildModule {
 
     /** 执行一次工会战合法的内部传送（加入出生点、复活、赛后回城等）。 */
     public boolean warTeleport(Player player, Location target) {
+        if (player != null && plugin.draftBusy(player.getUniqueId())) return false;
         if (player == null || target == null || target.getWorld() == null) {
             return false;
         }
@@ -119,11 +123,11 @@ public final class WarManager implements GuildModule {
 
     /** 玩家是否处于「准备阶段锁定」状态。 */
     public boolean isFrozen(UUID uuid) {
-        return frozen.contains(uuid) || capturing.contains(uuid) || (plugin.seasons() != null && plugin.seasons().frozen(uuid));
+        return frozen.contains(uuid) || capturing.contains(uuid) || restoringGear.contains(uuid) || (plugin.seasons() != null && plugin.seasons().frozen(uuid));
     }
 
     public boolean isCapturing(UUID uuid) {
-        return capturing.contains(uuid) || (plugin.seasons() != null && plugin.seasons().capturing(uuid));
+        return capturing.contains(uuid) || restoringGear.contains(uuid) || (plugin.seasons() != null && plugin.seasons().capturing(uuid));
     }
 
     /** 玩家当前的锁定坐标（准备阶段出生点）；未锁定时返回 null。 */
@@ -307,6 +311,7 @@ public final class WarManager implements GuildModule {
 
     @Override
     public void enable(LiuGuild plugin) {
+        stopping = false;
         if (!conf().enabled) {
             plugin.getLogger().info("工会战模块：未启用（war.enabled=false）。");
             return;
@@ -382,6 +387,13 @@ public final class WarManager implements GuildModule {
     @Override
     public void disable() {
         cancelTasks();
+        stopping = true;
+        for (UUID id : new ArrayList<>(restoringGear)) {
+            Player online = plugin.player(id);
+            if (online != null && localSnap.containsKey(id)) {
+                restoreSnapshot(id, online, true, () -> finishTeleport(id, online));
+            }
+        }
         // 关服/插件卸载：绝不结算奖励。取消进行中的工会战并还原玩家与竞技场。
         for (WarSession session : new ArrayList<>(sessions.values())) {
             GuildWar war = session.war;
@@ -776,6 +788,50 @@ public final class WarManager implements GuildModule {
         return WarMath.mirrorMaxAgeMillis(prepare, duration, settle, WarMath.MIRROR_SAFETY_MARGIN_MILLIS);
     }
 
+    // 登录检查必须按 Player 会话释放，旧连接的异步回调不能解锁新连接。
+    private final Map<UUID, Object> delayedReturns = new java.util.HashMap<>();
+    private final Map<UUID, Player> recoveryJobs = new java.util.HashMap<>();
+    private final Map<UUID, Player> checkingLogin = new java.util.HashMap<>();
+    private final Map<UUID, String> remoteAccepts = new java.util.HashMap<>();
+    private final Set<UUID> restoringGear = ConcurrentHashMap.newKeySet();
+    private boolean stopping;
+
+    public void beginLoginCheck(Player player) {
+        checkingLogin.put(player.getUniqueId(), player);
+    }
+
+    private void finishLoginCheck(Player player) {
+        UUID id = player.getUniqueId();
+        if (checkingLogin.get(id) == player) checkingLogin.remove(id);
+        if (recoveryJobs.get(id) == player) recoveryJobs.remove(id);
+    }
+
+    public String battleStatus(UUID id) {
+        if (isWarRestricted(id) || delayedReturns.containsKey(id) || (plugin.seasons() != null && plugin.seasons().pendingTravel(id))
+                || frozen.contains(id) || capturing.contains(id)
+                || localSnap.containsKey(id) || returnWar.containsKey(id) || restoringGear.contains(id)
+                || reconnectUntil.getOrDefault(id, 0L) > System.currentTimeMillis()) return "BUSY";
+        for (WarSession session : sessions.values()) {
+            if (session.accepted.contains(id) && (session.war.state() == WarState.MATCHED
+                    || session.war.state() == WarState.PREPARING)) return "BUSY";
+        }
+        String acceptedId = remoteAccepts.get(id);
+        if (acceptedId != null) {
+            GuildWar accepted = warById(acceptedId);
+            if (accepted != null && (accepted.state() == WarState.MATCHED || accepted.state() == WarState.PREPARING)
+                    && !isStaleMirror(accepted, System.currentTimeMillis())) return "BUSY";
+            remoteAccepts.remove(id);
+        }
+        return checkingLogin.containsKey(id) ? "CHECKING" : "FREE";
+    }
+
+    private boolean denyDraft(Player player) {
+        if (player == null) return true;
+        if (!plugin.draftBusy(player.getUniqueId())) return false;
+        player.sendMessage("§c请先退出战纹混战或匹配队列，等待传送结束后再参加工会战。");
+        return true;
+    }
+
     public boolean isInWar(UUID uuid) {
         return uuid != null && sideOf.containsKey(uuid);
     }
@@ -787,7 +843,7 @@ public final class WarManager implements GuildModule {
 
     /** 玩家是否处于工会战或旁观状态（禁止打开面板/菜单、禁止外部传送、禁止传送指令）。 */
     public boolean isWarRestricted(UUID uuid) {
-        return uuid != null && ((plugin.seasons() != null && plugin.seasons().restricted(uuid)) || isInWar(uuid) || spectators.contains(uuid) || sideOf.containsKey(uuid));
+        return uuid != null && (restoringGear.contains(uuid) || (plugin.seasons() != null && plugin.seasons().restricted(uuid)) || isInWar(uuid) || spectators.contains(uuid) || sideOf.containsKey(uuid));
     }
 
     public boolean isSpectator(UUID uuid) {
@@ -825,6 +881,7 @@ public final class WarManager implements GuildModule {
 
     /** 指定模式发起匹配。 */
     public void queue(Player player, Guild guild, String modeKey) {
+        if (denyDraft(player)) return;
         if (plugin.seasons() != null && plugin.seasons().isSeason(modeKey)) {
             player.sendMessage("§e赛季混战由管理员或时间表统一开启，符合条件的在线工会自动参赛，不进入两两匹配队列。");
             return;
@@ -2228,8 +2285,9 @@ public final class WarManager implements GuildModule {
         publishState(war, true);
         for (GuildWar.Party party : war.parties()) {
             if (party.initiator() != null) {
-                session.accepted.add(party.initiator());
                 Player initiator = plugin.player(party.initiator());
+                if (initiator != null && plugin.draftBusy(party.initiator())) continue;
+                session.accepted.add(party.initiator());
                 if (initiator != null && initiator.isOnline()) {
                     WarOrigin origin = originOf(initiator, war);
                     if (origin != null) {
@@ -2299,6 +2357,7 @@ public final class WarManager implements GuildModule {
 
     /** 接受邀请：只登记，不传送；10 秒窗口结束后统一进场。 */
     public void accept(Player player) {
+        if (denyDraft(player)) return;
         Guild guild = plugin.guilds().guildOf(player.getUniqueId());
         GuildWar war = guild == null ? null : warOf(guild.id());
         if (war == null || !"match".equalsIgnoreCase(war.mode()) || war.state() != WarState.MATCHED) {
@@ -2323,6 +2382,7 @@ public final class WarManager implements GuildModule {
         }
         // 非承办服：把接受结果发给承办服，由承办服在窗口结束时统一下发入场。
         if (plugin.bus() != null && plugin.bus().isReady()) {
+            remoteAccepts.put(player.getUniqueId(), war.id());
             plugin.publishAsync("WAR_ACCEPT", CrossServerBus.map(
                     "war", war.id(), "host", war.hostServer(), "server", plugin.serverId(),
                     "player", player.getUniqueId().toString()));
@@ -2606,7 +2666,7 @@ public final class WarManager implements GuildModule {
             if (p == null || !p.isOnline()) {
                 continue;
             }
-            if (!p.hasPermission("liuguild.war")) {
+            if (plugin.draftBusy(p.getUniqueId()) || !p.hasPermission("liuguild.war")) {
                 continue; // 无权限视为自愿不参战
             }
             if (roster.contains(p.getUniqueId()) || spectators.contains(p.getUniqueId())) {
@@ -2652,41 +2712,45 @@ public final class WarManager implements GuildModule {
             if (p == null || !p.isOnline()) {
                 continue;
             }
+            if (plugin.battles().busy(p.getUniqueId()) || plugin.draftBusy(p.getUniqueId())) continue;
             WarOrigin origin = originOf(p, war);
-            markers.put(p.getUniqueId(), CrossServerBus.pendingWarValue(
-                    war.id(),
-                    origin == null ? null : origin.sourceServer(),
-                    origin == null ? null : origin.world(),
-                    origin == null ? 0 : origin.x(),
-                    origin == null ? 0 : origin.y(),
-                    origin == null ? 0 : origin.z(),
-                    origin == null ? 0f : origin.yaw(),
-                    origin == null ? 0f : origin.pitch()));
+            markers.put(p.getUniqueId(), CrossServerBus.ticket(war.hostServer(), warPayload(war.id(), origin)));
         }
         if (markers.isEmpty()) {
             return;
         }
         final String host = war.hostServer();
+        var reservations = new java.util.HashMap<UUID, com.liu.liuguild.hook.BattleGate.Reservation>();
+        for (UUID id : markers.keySet()) reservations.put(id, plugin.battles().reserve(id));
         plugin.async(() -> {
             boolean ok = plugin.bus().setPendingWars(markers);
             plugin.sync(() -> {
                 if (!ok) {
+                    reservations.values().forEach(Runnable::run);
                     for (Player p : players) {
-                        if (p != null && p.isOnline()) {
+                        if (p != null && p.isOnline() && markers.containsKey(p.getUniqueId())) {
                             plugin.messages().send(p, "war-transfer-failed");
                         }
                     }
                     // 批量写标记可能部分成功：全部清掉，避免残留 180 秒。
                     plugin.async(() -> {
                         for (UUID uuid : markers.keySet()) {
-                            plugin.bus().deletePendingWar(uuid);
+                            plugin.bus().cancelTicket(Route.WAR, uuid, markers.get(uuid));
                         }
                     });
                     return;
                 }
                 List<UUID> failed = new ArrayList<>();
                 for (Player p : players) {
-                    if (p != null && p.isOnline() && !plugin.bus().transfer().connect(p, host)) {
+                    if (p == null) continue;
+                    var reservation = reservations.get(p.getUniqueId());
+                    if (reservation == null) continue;
+                    if (!reservation.claim() || !p.isOnline()) {
+                        failed.add(p.getUniqueId());
+                        continue;
+                    }
+                    if (isWarRestricted(p.getUniqueId()) || localSnap.containsKey(p.getUniqueId())
+                            || !plugin.bus().transfer().connect(p, host)) {
                         plugin.messages().send(p, "war-transfer-failed");
                         failed.add(p.getUniqueId());
                     }
@@ -2694,7 +2758,7 @@ public final class WarManager implements GuildModule {
                 if (!failed.isEmpty()) {
                     plugin.async(() -> {
                         for (UUID uuid : failed) {
-                            plugin.bus().deletePendingWar(uuid);
+                            plugin.bus().cancelTicket(Route.WAR, uuid, markers.get(uuid));
                         }
                     });
                 }
@@ -2703,14 +2767,14 @@ public final class WarManager implements GuildModule {
                 plugin.syncDelayed(() -> {
                     List<UUID> stale = new ArrayList<>();
                     for (Player p : players) {
-                        if (p != null && p.isOnline()) {
+                        if (p != null && p.isOnline() && markers.containsKey(p.getUniqueId())) {
                             stale.add(p.getUniqueId());
                         }
                     }
                     if (!stale.isEmpty()) {
                         plugin.async(() -> {
                             for (UUID uuid : stale) {
-                                plugin.bus().deletePendingWar(uuid);
+                                plugin.bus().cancelTicket(Route.WAR, uuid, markers.get(uuid));
                             }
                         });
                     }
@@ -2726,6 +2790,7 @@ public final class WarManager implements GuildModule {
     }
 
     private void transferToWar(Player player, GuildWar war) {
+        if (player == null || plugin.draftBusy(player.getUniqueId())) return;
         if (!plugin.bus().isReady() || !plugin.bus().transfer().available()) {
             plugin.messages().send(player, "war-transfer-failed");
             return;
@@ -2737,39 +2802,43 @@ public final class WarManager implements GuildModule {
         if (origin == null || !war.id().equals(origin.warId())) {
             origin = originOf(player, war);
         }
-        final WarOrigin transferOrigin = origin;
-        // 先异步写「待入场」标记（Redis IO），成功后再回主线程发起代理传送；
-        // 标记同时携带出发服/坐标，供赛后跨服返程与崩溃恢复。
+        sendTicket(player, host, Route.WAR, warPayload(warId, origin), ok -> {
+            if (!ok) plugin.messages().send(player, "war-transfer-failed");
+        });
+    }
+
+    private static String warPayload(String warId, WarOrigin origin) {
+        if (origin == null) return warId;
+        return CrossServerBus.pendingWarValue(warId, origin.sourceServer(), origin.world(),
+                origin.x(), origin.y(), origin.z(), origin.yaw(), origin.pitch());
+    }
+
+    /** Redis 写入后必须再次核实原连接。代理未切服时只撤销本次请求。 */
+    private boolean sendTicket(Player player, String host, Route route, String payload,
+                               java.util.function.Consumer<Boolean> result) {
+        UUID id = player.getUniqueId();
+        if (host == null || host.isBlank() || !player.isOnline() || plugin.battles().busy(id)
+                || restoringGear.contains(id) || plugin.draftBusy(id)) return false;
+        String ticket = CrossServerBus.ticket(host, payload);
+        var reservation = plugin.battles().reserve(id);
+        Runnable cancel = () -> plugin.async(() -> plugin.bus().cancelTicket(route, id, ticket));
         plugin.async(() -> {
-            boolean ok = plugin.bus().setPendingWar(uuid, warId,
-                    transferOrigin == null ? null : transferOrigin.sourceServer(),
-                    transferOrigin == null ? null : transferOrigin.world(),
-                    transferOrigin == null ? 0 : transferOrigin.x(),
-                    transferOrigin == null ? 0 : transferOrigin.y(),
-                    transferOrigin == null ? 0 : transferOrigin.z(),
-                    transferOrigin == null ? 0f : transferOrigin.yaw(),
-                    transferOrigin == null ? 0f : transferOrigin.pitch());
-            if (!ok) {
-                plugin.sync(() -> plugin.messages().send(player, "war-transfer-failed"));
-                return;
-            }
+            boolean written = plugin.bus().writeTicket(route, id, ticket);
             plugin.sync(() -> {
-                if (!player.isOnline()) {
+                if (!reservation.claim() || !player.isOnline() || plugin.player(id) != player) {
+                    cancel.run();
                     return;
                 }
-                if (!plugin.bus().transfer().connect(player, host)) {
-                    plugin.messages().send(player, "war-transfer-failed");
-                    plugin.async(() -> plugin.bus().deletePendingWar(uuid));
-                    return;
-                }
-                // 代理受理后超时未切服：清掉待入场标记，防止正常进服被误拉入战局。
-                plugin.syncDelayed(() -> {
-                    if (player.isOnline()) {
-                        plugin.async(() -> plugin.bus().deletePendingWar(uuid));
-                    }
+                boolean sent = written && !isWarRestricted(id) && !localSnap.containsKey(id)
+                        && plugin.bus().transfer().connect(player, host);
+                if (!sent) cancel.run();
+                else plugin.syncDelayed(() -> {
+                    if (player.isOnline() && plugin.player(id) == player) cancel.run();
                 }, 600L);
+                result.accept(sent);
             });
         });
+        return true;
     }
 
     /** 本服用于跨服传送的标识：优先代理登记名，回退 server-id。 */
@@ -2833,13 +2902,13 @@ public final class WarManager implements GuildModule {
         });
     }
 
-    private void deleteOriginAsync(UUID uuid) {
+    private void deleteOriginAsync(UUID uuid, String warId) {
         if (uuid == null) {
             return;
         }
         plugin.async(() -> {
             try {
-                plugin.repo().deleteWarOrigin(uuid);
+                plugin.repo().deleteWarOrigin(uuid, warId);
             } catch (Exception e) {
                 plugin.getLogger().warning("清理跨服返程出发地失败: " + e.getMessage());
             }
@@ -2852,7 +2921,8 @@ public final class WarManager implements GuildModule {
      * 目的服接入时消费标记并传送到坐标。</p>
      */
     private void returnToOrigin(Player player, WarOrigin origin) {
-        if (player == null || !player.isOnline() || origin == null) {
+        if (player == null || !player.isOnline() || origin == null || isWarRestricted(player.getUniqueId())
+                || plugin.draftBusy(player.getUniqueId())) {
             return;
         }
         UUID uuid = player.getUniqueId();
@@ -2862,7 +2932,7 @@ public final class WarManager implements GuildModule {
                 || origin.sourceServer().equalsIgnoreCase(localServerName());
         if (local) {
             if (teleportToOriginLocal(player, origin)) {
-                deleteOriginAsync(uuid);
+                deleteOriginAsync(uuid, origin.warId());
             }
             return;
         }
@@ -2871,17 +2941,10 @@ public final class WarManager implements GuildModule {
             teleportToOriginLocal(player, origin);
             return;
         }
-        plugin.async(() -> {
-            boolean ok = plugin.bus().setPendingReturn(uuid, origin.world(), origin.x(), origin.y(),
-                    origin.z(), origin.yaw(), origin.pitch());
-            plugin.sync(() -> {
-                if (ok && player.isOnline() && plugin.bus().transfer().connect(player, origin.sourceServer())) {
-                    // 目的服消费 war:return 并成功传送后再删记录；传送失败时保留记录供下次登录重试。
-                    originOf.remove(uuid);
-                } else if (player.isOnline()) {
-                    teleportToOriginLocal(player, origin);
-                }
-            });
+        sendTicket(player, origin.sourceServer(), Route.RETURN, CrossServerBus.returnValue(origin.world(),
+                origin.x(), origin.y(), origin.z(), origin.yaw(), origin.pitch()) + CrossServerBus.UNIT + origin.warId(), sent -> {
+            if (sent) originOf.remove(uuid, origin);
+            else if (!plugin.draftBusy(uuid)) teleportToOriginLocal(player, origin);
         });
     }
 
@@ -3796,6 +3859,7 @@ public final class WarManager implements GuildModule {
 
     /** 把管理员传送到当前竞技场（旁观点）；无进行中战斗时传到默认场地 A 点。 */
     public boolean teleportToArena(Player player) {
+        if (denyDraft(player)) return false;
         GuildWar war = current;
         if (war == null) {
             // 非承办服：观察到一场进行中、由其它子服承办的战斗时，先传送到承办服。
@@ -3824,27 +3888,16 @@ public final class WarManager implements GuildModule {
      * 抵达后由 {@link #teleportToArena(Player, String)} 送到场地。
      */
     public boolean transferToArena(Player player, String host, String arenaId) {
+        if (denyDraft(player)) return false;
         if (player == null || host == null || host.isBlank() || arenaId == null || arenaId.isBlank()) {
             return false;
         }
         if (!plugin.bus().isReady() || !plugin.bus().transfer().available()) {
             return false;
         }
-        final UUID uuid = player.getUniqueId();
-        plugin.async(() -> {
-            if (!plugin.bus().setPendingArena(uuid, arenaId)) {
-                plugin.sync(() -> {
-                    if (player.isOnline()) plugin.messages().send(player, "war-transfer-failed");
-                });
-                return;
-            }
-            plugin.sync(() -> {
-                if (player.isOnline()) {
-                    plugin.bus().transfer().connect(player, host);
-                }
-            });
+        return sendTicket(player, host, Route.ARENA, arenaId, sent -> {
+            if (!sent) plugin.messages().send(player, "war-transfer-failed");
         });
-        return true;
     }
 
     /** 跨服镜像里任意一场仍在进行的工会战（用于非承办服的管理员传送）。 */
@@ -4104,6 +4157,7 @@ public final class WarManager implements GuildModule {
     // =====================================================================
 
     public void join(Player player) {
+        if (denyDraft(player)) return;
         if (!player.hasPermission("liuguild.war")) {
             plugin.messages().send(player, "no-permission");
             return;
@@ -4153,6 +4207,7 @@ public final class WarManager implements GuildModule {
         }
         Guild guild = plugin.guilds().guildOf(player.getUniqueId());
         GuildWar war = guild == null ? null : warOf(guild.id());
+        if (war != null) remoteAccepts.remove(player.getUniqueId(), war.id());
         WarSession session = war == null ? null : session(war);
         if (session != null) {
             // 拒绝必须撤销之前的接受：否则接受窗口结束时仍会把玩家传送进场。
@@ -4201,11 +4256,23 @@ public final class WarManager implements GuildModule {
 
     /** 玩家进入承办服后由监听器调用，消费待处理工会战 / 跨服竞技场传送。 */
     public void onPlayerJoinServer(Player player) {
+        readArrival(player, true);
+    }
+
+    private void readArrival(Player player, boolean first) {
+        if (!player.isOnline() || plugin.player(player.getUniqueId()) != player) return;
         final UUID uuid = player.getUniqueId();
+        boolean detecting = first && plugin.bus().isReady() && plugin.bus().transfer().proxyName() == null;
         // 消费标记是 Redis IO，放异步；拿到后再回主线程入队/传送，避免卡主线程。
         plugin.async(() -> {
-            // 三个标记一次 pipeline 取回，避免每次接入做 3 次 Redis 往返。
+            // 一次原子操作取回本服的四类标记，其他服的请求保留。
             String[] pending = plugin.bus().consumePendingMarkers(uuid);
+            if (detecting && java.util.Arrays.stream(pending).allMatch(java.util.Objects::isNull)) {
+                plugin.syncDelayed(() -> {
+                    if (plugin.bus().transfer().proxyName() != null) readArrival(player, false);
+                }, 20L);
+                return;
+            }
             String pendingWar = pending.length > 0 ? pending[0] : null;
             String returnData = pending.length > 1 ? pending[1] : null;
             String arenaId = pending.length > 2 ? pending[2] : null;
@@ -4215,9 +4282,8 @@ public final class WarManager implements GuildModule {
             WarOrigin spectateOrigin = parseOrigin(uuid, pendingSpectate);
             String spectateWarId = parseWarId(pendingSpectate);
             plugin.sync(() -> {
-                if (!player.isOnline()) {
-                    return;
-                }
+                if (!player.isOnline() || plugin.player(uuid) != player || isWarRestricted(uuid)
+                        || localSnap.containsKey(uuid) || plugin.draftBusy(uuid)) return;
                 if (returnData != null && !returnData.isBlank()) {
                     teleportPendingReturn(player, returnData);
                     return;
@@ -4269,6 +4335,7 @@ public final class WarManager implements GuildModule {
 
     /** 抵达承办服时战斗尚未完成认领/准备：短轮询等待，超时再按出发地送回。 */
     private void joinWhenReady(Player player, String warId, WarOrigin origin, int attempt) {
+        if (player == null || plugin.draftBusy(player.getUniqueId())) return;
         if (player == null || !player.isOnline()) {
             return;
         }
@@ -4288,6 +4355,7 @@ public final class WarManager implements GuildModule {
     }
 
     private void spectateWhenReady(Player player, String warId, WarOrigin origin, int attempt) {
+        if (player == null || plugin.draftBusy(player.getUniqueId())) return;
         if (player == null || !player.isOnline()) {
             return;
         }
@@ -4358,7 +4426,7 @@ public final class WarManager implements GuildModule {
             }
             returning.add(player.getUniqueId());
             plugin.syncDelayed(() -> returning.remove(player.getUniqueId()), 200L);
-            deleteOriginAsync(player.getUniqueId());
+            if (parts.length > 6) deleteOriginAsync(player.getUniqueId(), parts[6]);
             plugin.messages().send(player, "war-returned");
         } catch (RuntimeException e) {
             plugin.getLogger().warning("解析赛后返程标记失败: " + e.getMessage());
@@ -4397,7 +4465,9 @@ public final class WarManager implements GuildModule {
     }
 
     private void joinLocal(Player player, GuildWar war, WarOrigin origin) {
-        if (player == null || !player.isOnline() || localSnap.containsKey(player.getUniqueId())
+        if (player == null || plugin.draftBusy(player.getUniqueId())) return;
+        if (!player.isOnline() || plugin.player(player.getUniqueId()) != player
+                || restoringGear.contains(player.getUniqueId()) || localSnap.containsKey(player.getUniqueId())
                 || spectators.contains(player.getUniqueId())) {
             return;
         }
@@ -4534,8 +4604,7 @@ public final class WarManager implements GuildModule {
             }
             // 公平血量（屏蔽蟠桃 + 把最大生命归一）在 kits().apply() 内部统一接线，
             // 保证“先归一、再发套装/回满”的顺序，任何入口都不会漏。
-            plugin.kits().apply(player, mode);
-            teleportToSpawn(player, war, s);
+            if (!equipAndTeleport(player, war, s, mode)) return;
             // 切世界时 PlayerTitle 等插件可能重新施加称号属性；传送后立刻再归一一次，
             // 避免在下一轮每秒兜底之前出现“20/40”的窗口。
             if (plugin.fairHealth() != null) {
@@ -4563,6 +4632,7 @@ public final class WarManager implements GuildModule {
      */
     public void autoRejoin(Player player) {
         if (player == null || !player.isOnline() || plugin.guilds() == null
+                || plugin.player(player.getUniqueId()) != player || plugin.draftBusy(player.getUniqueId())
                 || isInWar(player.getUniqueId()) || localSnap.containsKey(player.getUniqueId())
                 || spectators.contains(player.getUniqueId())) {
             return;
@@ -4578,7 +4648,7 @@ public final class WarManager implements GuildModule {
         UUID uuid = player.getUniqueId();
         long now = System.currentTimeMillis();
         if (isReconnectAllowed(war, uuid, now)) {
-            clearWarReconnectAsync(uuid);
+            clearWarReconnectAsync(uuid, war.id());
             if (isHostServer(war.hostServer())) {
                 joinLocal(player, war);
             } else {
@@ -4590,12 +4660,13 @@ public final class WarManager implements GuildModule {
             return;
         }
         plugin.async(() -> {
-            String warId = plugin.bus().consumeWarReconnect(uuid);
+            String warId = plugin.bus().consumeWarReconnect(uuid, war.id());
             if (warId == null || warId.isBlank()) {
                 return;
             }
             plugin.sync(() -> {
-                if (!player.isOnline()) {
+                if (!player.isOnline() || plugin.player(uuid) != player || isWarRestricted(uuid)
+                        || localSnap.containsKey(uuid) || plugin.battles().busy(uuid) || plugin.draftBusy(uuid)) {
                     return;
                 }
                 Guild currentGuild = plugin.guilds().guildOf(uuid);
@@ -4624,15 +4695,16 @@ public final class WarManager implements GuildModule {
         });
     }
 
-    private void clearWarReconnectAsync(UUID uuid) {
+    private void clearWarReconnectAsync(UUID uuid, String warId) {
         if (uuid == null || plugin.bus() == null || !plugin.bus().isReady()) {
             return;
         }
-        plugin.async(() -> plugin.bus().clearWarReconnect(uuid));
+        plugin.async(() -> plugin.bus().clearWarReconnect(uuid, warId));
     }
 
     /** 开战后掉线重连；远程玩家先转送到承办服，由承办服校验宽限。 */
     public void rejoin(Player player) {
+        if (denyDraft(player)) return;
         Guild guild = plugin.guilds().guildOf(player.getUniqueId());
         if (guild == null) {
             plugin.messages().send(player, "not-in-guild");
@@ -4663,6 +4735,7 @@ public final class WarManager implements GuildModule {
     }
 
     public void spectate(Player player) {
+        if (denyDraft(player)) return;
         Guild guild = plugin.guilds().guildOf(player.getUniqueId());
         GuildWar war = guild == null ? current : warOf(guild.id());
         if (war == null) {
@@ -4685,34 +4758,8 @@ public final class WarManager implements GuildModule {
             plugin.messages().send(player, "war-transfer-failed");
             return;
         }
-        final UUID uuid = player.getUniqueId();
-        final String host = war.hostServer();
-        final String warId = war.id();
-        final WarOrigin origin = originOf(player, war);
-        plugin.async(() -> {
-            boolean ok = plugin.bus().setPendingSpectate(uuid, warId,
-                    origin == null ? null : origin.sourceServer(),
-                    origin == null ? null : origin.world(),
-                    origin == null ? 0 : origin.x(),
-                    origin == null ? 0 : origin.y(),
-                    origin == null ? 0 : origin.z(),
-                    origin == null ? 0f : origin.yaw(),
-                    origin == null ? 0f : origin.pitch());
-            plugin.sync(() -> {
-                if (!ok) {
-                    plugin.messages().send(player, "war-transfer-failed");
-                    return;
-                }
-                if (!player.isOnline()) {
-                    return;
-                }
-                if (plugin.bus().transfer().connect(player, host)) {
-                    plugin.messages().send(player, "war-spectate-joining");
-                } else {
-                    plugin.messages().send(player, "war-transfer-failed");
-                }
-            });
-        });
+        sendTicket(player, war.hostServer(), Route.SPECTATE, warPayload(war.id(), originOf(player, war)),
+                sent -> plugin.messages().send(player, sent ? "war-spectate-joining" : "war-transfer-failed"));
     }
 
     private boolean spectateLocal(Player player, GuildWar war) {
@@ -4720,7 +4767,9 @@ public final class WarManager implements GuildModule {
     }
 
     private boolean spectateLocal(Player player, GuildWar war, WarOrigin origin) {
-        if (player == null || !player.isOnline() || localSnap.containsKey(player.getUniqueId())
+        if (player == null || plugin.draftBusy(player.getUniqueId())) return false;
+        if (!player.isOnline() || plugin.player(player.getUniqueId()) != player
+                || restoringGear.contains(player.getUniqueId()) || localSnap.containsKey(player.getUniqueId())
                 || spectators.contains(player.getUniqueId()) || sideOf.containsKey(player.getUniqueId())
                 || !modeOf(war).allowSpectators || !war.state().isLive()) return false;
         World world = arenaWorld(war);
@@ -4750,8 +4799,14 @@ public final class WarManager implements GuildModule {
             if (!player.isOnline() || session(war) == null || !spectators.contains(player.getUniqueId())) {
                 return;
             }
-            player.setGameMode(org.bukkit.GameMode.SPECTATOR);
-            warTeleport(player, target);
+            try {
+                player.setGameMode(org.bukkit.GameMode.SPECTATOR);
+                if (!warTeleport(player, target)) throw new IllegalStateException("观战传送被取消");
+            } catch (RuntimeException error) {
+                plugin.getLogger().warning("观战入场失败，归还快照 " + player.getName() + ": " + error.getMessage());
+                leaveSpectator(player.getUniqueId());
+                return;
+            }
             showWarBar(player.getUniqueId());
         });
         return true;
@@ -4831,7 +4886,6 @@ public final class WarManager implements GuildModule {
             returnArena.remove(uuid);
         });
         if (p != null) {
-            p.setGameMode(org.bukkit.GameMode.SURVIVAL);
             hideWarBar(p, leaving);
         }
     }
@@ -4867,7 +4921,11 @@ public final class WarManager implements GuildModule {
      * （必须在竞技场世界销毁前执行）。
      */
     private void finishTeleport(UUID uuid, Player player) {
-        if (player == null) {
+        if (player == null) return;
+        if (stopping) {
+            // 调度器即将关闭，只做同步本服撤离。跨服记录留待下次登录恢复。
+            Location safe = safeReturnLocation(returnLoc.get(uuid));
+            if (safe != null && safe.getWorld() != null) warTeleport(player, safe);
             return;
         }
         GuildWar returningWar = returnWar.get(uuid);
@@ -4905,10 +4963,9 @@ public final class WarManager implements GuildModule {
                 plugin.getLogger().warning("after-war.end-spawn 指向即将销毁的临时竞技场世界（"
                         + world.getName() + "），改为按 auto-return 送回出发地。");
             } else {
-                warTeleport(player, aw.endSpawn.toLocation(world));
-                if (origin != null) {
+                if (warTeleport(player, aw.endSpawn.toLocation(world)) && origin != null) {
                     originOf.remove(uuid);
-                    deleteOriginAsync(uuid);
+                    deleteOriginAsync(uuid, origin.warId());
                 }
                 return;
             }
@@ -4919,7 +4976,7 @@ public final class WarManager implements GuildModule {
             // 明确配置“不返回”：清掉出发地记录，避免下次登录又被跨服送回。
             if (origin != null) {
                 originOf.remove(uuid);
-                deleteOriginAsync(uuid);
+                deleteOriginAsync(uuid, origin.warId());
             }
             return; // 不返回也不设集合点：保留原位（仅世界被保留时安全）
         }
@@ -4946,18 +5003,21 @@ public final class WarManager implements GuildModule {
                 ? (returningArena.tempWorld.builtin || returningArena.hasTemplate())
                 : (arena != null || builtinWorld != null);
         long delay = temporaryWorld ? 0L : Math.max(0, aw.returnDelaySeconds) * 20L;
+        Runnable move = () -> {
+            if (!player.isOnline() || plugin.player(uuid) != player || isWarRestricted(uuid)
+                    || (origin != null && originOf.get(uuid) != origin)) return;
+            if (warTeleport(player, target) && origin != null && originOf.remove(uuid, origin)) {
+                deleteOriginAsync(uuid, origin.warId());
+            }
+        };
         if (delay > 0) {
+            Object token = new Object();
+            delayedReturns.put(uuid, token);
             plugin.syncDelayed(() -> {
-                if (player.isOnline()) {
-                    warTeleport(player, target);
-                }
+                if (delayedReturns.remove(uuid, token)) move.run();
             }, delay);
         } else {
-            warTeleport(player, target);
-        }
-        if (origin != null) {
-            originOf.remove(uuid);
-            deleteOriginAsync(uuid);
+            move.run();
         }
     }
 
@@ -4980,19 +5040,14 @@ public final class WarManager implements GuildModule {
             plugin.getLogger().warning("跨服返程不可用（Redis/传送未就绪），保留出发地记录: " + uuid);
             return;
         }
-        plugin.async(() -> {
-            boolean ok = plugin.bus().setPendingReturn(uuid, world, x, y, z, yaw, pitch);
-            plugin.sync(() -> {
-                if (!player.isOnline()) {
-                    return;
-                }
-                if (ok && plugin.bus().transfer().connect(player, server)) {
-                    originOf.remove(uuid);
-                    // 出发地记录留给目的服在真正传送成功后删除，避免“消息发出但切服失败”丢记录。
-                } else {
-                    plugin.getLogger().warning("跨服返程传送失败，保留出发地记录: " + uuid);
-                }
-            });
+        WarOrigin origin = originOf.get(uuid);
+        sendTicket(player, server, Route.RETURN, CrossServerBus.returnValue(world, x, y, z, yaw, pitch)
+                + CrossServerBus.UNIT + (origin == null ? "" : origin.warId()), sent -> {
+            if (sent) {
+                if (origin != null) originOf.remove(uuid, origin);
+            } else {
+                plugin.getLogger().warning("跨服返程传送失败，保留出发地记录: " + uuid);
+            }
         });
     }
 
@@ -5018,16 +5073,34 @@ public final class WarManager implements GuildModule {
         return def.teamSpawn(side, memberIndex);
     }
 
-    private void teleportToSpawn(Player player, GuildWar war, String side) {
-        World world = arenaWorld(war);
-        if (world == null) {
-            return;
+    private boolean equipAndTeleport(Player player, GuildWar war, String side, WarMode mode) {
+        UUID id = player.getUniqueId();
+        if (!player.isOnline() || warOfPlayer(id) != war || !localSnap.containsKey(id)
+                || capturing.contains(id) || restoringGear.contains(id)) return false;
+        try {
+            plugin.kits().apply(player, mode);
+            if (!teleportToSpawn(player, war, side)) throw new IllegalStateException("出生点传送被取消");
+            return true;
+        } catch (RuntimeException error) {
+            plugin.getLogger().warning("工会战入场或复活失败，归还装备 " + id + ": " + error.getMessage());
+            if (warOfPlayer(id) == war && localSnap.containsKey(id)) {
+                leaveLocal(id);
+                war.removePlayer(id);
+                handledLethal.remove(id);
+                if (war.state() == WarState.ACTIVE) checkElimination(war, side);
+            }
+            return false;
         }
+    }
+
+    private boolean teleportToSpawn(Player player, GuildWar war, String side) {
+        World world = arenaWorld(war);
+        if (world == null) return false;
         ArenaDef def = arenaDef(war);
         ArenaDef.Spawn spawn = assignedSpawn(def, war, side, player.getUniqueId());
         Location loc = (spawn == null ? def.partySpawn(Math.max(0, war.partyIndex(side)),
                 Math.max(1, war.parties().size()), 0) : spawn).toLocation(world);
-        warTeleport(player, loc);
+        return warTeleport(player, loc) && player.getWorld() == world;
     }
 
     private World arenaWorld(GuildWar war) {
@@ -5106,6 +5179,7 @@ public final class WarManager implements GuildModule {
         String playerName = player.getName();
         if (plugin.buffs() != null) plugin.buffs().suspend(player);
         plugin.gui().closeMenu(player);
+        delayedReturns.remove(uuid);
         capturing.add(uuid);
         KitService.Snapshot snap = plugin.kits().snapshot(player);
         localSnap.put(uuid, snap);
@@ -5151,6 +5225,7 @@ public final class WarManager implements GuildModule {
                 // 因此拒绝本次入场，并立即触发恢复流程。
                 plugin.getLogger().warning("检测到未恢复的工会战装备托管快照，拒绝入场: " + uuid);
                 plugin.sync(() -> {
+                    if (localSnap.get(uuid) != snap) return;
                     abortEntry(uuid, player, war, snap, "war-escrow-pending");
                     if (player.isOnline()) {
                         recoverPendingEscrow(player);
@@ -5159,7 +5234,6 @@ public final class WarManager implements GuildModule {
                 return;
             }
             plugin.sync(() -> {
-                capturing.remove(uuid);
                 if (!player.isOnline() || localSnap.get(uuid) != snap || session(war) == null
                         || !war.state().isLive()) {
                     // 托管已落库但套装还没发放：删除入库记录并清掉本场临时状态，
@@ -5174,18 +5248,20 @@ public final class WarManager implements GuildModule {
                     abortEntry(uuid, player, war, snap, null);
                     return;
                 }
-                completeCapture(player, afterCaptured);
+                capturing.remove(uuid);
+                EscrowKey key = new EscrowKey(escrow.warId(), escrow.createdAt());
+                escrowKeys.put(uuid, key);
+                completeCapture(player, snap, key, afterCaptured);
             });
         });
     }
 
     /** 入场前置步骤失败：清理本场临时状态并通知玩家，不触碰尚未替换的背包。 */
     private void abortEntry(UUID uuid, Player player, GuildWar war, KitService.Snapshot snap, String messageKey) {
-        if (uuid == null) {
-            return;
-        }
+        // 旧连接的写库回调不得清掉新一局的阵营、装备和出发地。
+        if (uuid == null || localSnap.get(uuid) != snap) return;
         capturing.remove(uuid);
-        localSnap.remove(uuid, snap);
+        localSnap.remove(uuid);
         sideOf.remove(uuid);
         spectators.remove(uuid);
         returnLoc.remove(uuid);
@@ -5207,16 +5283,16 @@ public final class WarManager implements GuildModule {
         }
     }
 
-    private void completeCapture(Player player, Runnable afterCaptured) {
+    private void completeCapture(Player player, KitService.Snapshot snap, EscrowKey key, Runnable afterCaptured) {
         UUID uuid = player.getUniqueId();
         if (plugin.sparrow() != null && plugin.sparrow().available()) {
             // SparrowSync 在主线程调用 save(uuid) 时会同步完成玩家背包采集（CaptureMode.SYNC），
             // 然后异步编码写库；因此 invoke 返回后即可安全发放竞技场统一装备。
             CompletableFuture<UUID> future = plugin.sparrow().capture(uuid);
-            future.thenAccept(id -> {
+            future.thenAccept(id -> plugin.sync(() -> {
                 if (id != null) {
                     // 若在异步写库完成前玩家已经退场/还原完毕（localSnap 已移除），则直接释放固定，不留残留
-                    if (!localSnap.containsKey(uuid) && !sideOf.containsKey(uuid)) {
+                    if (localSnap.get(uuid) != snap || escrowKeys.get(uuid) != key || !player.isOnline()) {
                         plugin.sparrow().unpin(id);
                         return;
                     }
@@ -5225,12 +5301,12 @@ public final class WarManager implements GuildModule {
                     plugin.sparrow().pin(id);
                     plugin.async(() -> {
                         try {
-                            plugin.repo().updateWarEscrowSparrowId(uuid, id);
+                            plugin.repo().updateWarEscrowSparrowId(uuid, key.warId(), key.createdAt(), id);
                         } catch (Exception ignored) {
                         }
                     });
                 }
-            });
+            }));
         }
         if (afterCaptured != null) {
             afterCaptured.run();
@@ -5245,10 +5321,11 @@ public final class WarManager implements GuildModule {
      * @param afterRestore 还原完成（含坐标恢复）后的回调，用于执行 {@code finishTeleport} 覆盖坐标
      */
     private void restoreSnapshot(UUID uuid, Player player, boolean quitting, Runnable afterRestore) {
+        if (!quitting && restoringGear.contains(uuid)) return;
         capturing.remove(uuid);
         // 合成栏/光标不在 41 格快照内，SparrowSync 分支也不会覆盖它们；
         // 所有还原入口先清掉，避免套件留在界面里被原版退回背包。
-        if (player != null) {
+        if (player != null && localSnap.containsKey(uuid)) {
             // 先清掉套件，再关界面；closeInventory 不能把套件退回背包。
             plugin.kits().clearCraftingGrid(player);
             player.setItemOnCursor(null);
@@ -5256,12 +5333,14 @@ public final class WarManager implements GuildModule {
             plugin.kits().clearCraftingGrid(player);
         }
         UUID sparrowId = sparrowSnap.remove(uuid);
-        KitService.Snapshot snap = localSnap.remove(uuid);
+        KitService.Snapshot snap = localSnap.get(uuid);
+        EscrowKey key = escrowKeys.get(uuid);
+        if (quitting) restoringGear.remove(uuid);
 
         // 退出服务器路径：SparrowSync 在 PlayerQuitEvent(MONITOR) 已把会话置为 SAVING，
         // 并在 1 tick 后采集 Player 对象保存 DISCONNECT 快照。
         // 因此退服时必须【立即同步】用本地快照把 Player 的背包/装备/等级还原回原样！
-        if (quitting) {
+        if (quitting || stopping) {
             if (snap != null && player != null) {
                 // 不在此处传送：退服流程中来回复传送既可能被传送拦截拦截，也毫无意义；
                 // 坐标由服务器保存的退出位置决定，装备/等级/游戏模式才是必须还原的关键。
@@ -5270,39 +5349,40 @@ public final class WarManager implements GuildModule {
             if (sparrowId != null && plugin.sparrow() != null && plugin.sparrow().available()) {
                 plugin.sparrow().unpin(sparrowId);
             }
-            if (snap != null && player != null) deleteEscrowAsync(uuid);
+            if (snap != null && player != null) finishRestore(uuid, snap, key);
             if (afterRestore != null) {
                 afterRestore.run();
             }
             return;
         }
 
-        if (sparrowId != null && plugin.sparrow() != null && plugin.sparrow().available()) {
+        if (sparrowId != null && snap != null && player != null && player.isOnline()
+                && plugin.sparrow() != null && plugin.sparrow().available()) {
+            restoringGear.add(uuid);
             plugin.sparrow().restore(uuid, sparrowId).whenComplete((ok, ex) -> {
                 plugin.sparrow().unpin(sparrowId);
                 plugin.sync(() -> {
-                    Player p = player != null && player.isOnline() ? player : plugin.player(uuid);
+                    // 等待期间若退出，Quit 处理已同步归还。绝不把旧结果写到同 UUID 的新连接。
+                    if (localSnap.get(uuid) != snap || escrowKeys.get(uuid) != key) return;
+                    restoringGear.remove(uuid);
+                    if (!player.isOnline() || plugin.player(uuid) != player) {
+                        localSnap.remove(uuid);
+                        escrowKeys.remove(uuid);
+                        return; // 保留数据库记录供登录恢复
+                    }
+                    Player p = player;
                     if (!Boolean.TRUE.equals(ok)) {
-                        // Sparrow Sync 还原失败时回退本地快照
-                        if (snap != null && p != null) {
-                            plugin.kits().restore(p, snap, true);
-                        } else {
-                            // 玩家已离线且 SparrowSync 失败：保留数据库托管记录，等下次上线兜底恢复
-                            if (afterRestore != null) {
-                                afterRestore.run();
-                            }
-                            return;
-                        }
-                    } else if (snap != null && p != null) {
+                        plugin.kits().restore(p, snap, true);
+                    } else {
                         // SparrowSync 默认 skip-online-restore-data 跳过 health 与 location，
                         // 用本地快照补齐血量，位置交由后续 finishTeleport 统一处理
+                        if (snap.gameMode() != null && p.getGameMode() != snap.gameMode()) p.setGameMode(snap.gameMode());
+                        snap.restoreLocal(p);
                         com.liu.liuguild.util.ApiCompat.setHealthSafely(p, snap.health());
                     }
-                    if (p != null) {
-                        plugin.kits().clearCraftingGrid(p);
-                        p.setItemOnCursor(null);
-                    }
-                    deleteEscrowAsync(uuid);
+                    plugin.kits().clearCraftingGrid(p);
+                    p.setItemOnCursor(null);
+                    finishRestore(uuid, snap, key);
                     if (afterRestore != null) {
                         afterRestore.run();
                     }
@@ -5312,17 +5392,28 @@ public final class WarManager implements GuildModule {
         }
         if (snap != null && player != null) {
             plugin.kits().restore(player, snap, true);
-            deleteEscrowAsync(uuid);
+            finishRestore(uuid, snap, key);
+        } else if (player == null) {
+            localSnap.remove(uuid);
+            escrowKeys.remove(uuid);
         }
         if (afterRestore != null) {
             afterRestore.run();
         }
     }
 
-    private void deleteEscrowAsync(UUID uuid) {
+    private void finishRestore(UUID uuid, KitService.Snapshot snap, EscrowKey key) {
+        if (localSnap.get(uuid) != snap) return;
+        localSnap.remove(uuid);
+        escrowKeys.remove(uuid);
+        // 写库尚未确认时退出，由原写库回调负责清理，不能删除之前一场遗留的托管。
+        if (key != null) deleteEscrowAsync(uuid, key);
+    }
+
+    private void deleteEscrowAsync(UUID uuid, EscrowKey key) {
         plugin.async(() -> {
             try {
-                plugin.repo().deleteWarEscrow(uuid);
+                plugin.repo().deleteWarEscrow(uuid, key.warId(), key.createdAt());
             } catch (Exception e) {
                 plugin.getLogger().warning("清理工会战装备托管记录失败: " + e.getMessage());
             }
@@ -5361,37 +5452,57 @@ public final class WarManager implements GuildModule {
      * 若该玩家当前不在进行中的工会战内，则自动归还托管装备并清理记录。
      */
     public void recoverPendingEscrow(Player player) {
-        if (player == null) {
+        recoverPendingEscrow(player, 0);
+    }
+
+    private void recoverPendingEscrow(Player player, int retry) {
+        if (player == null || !player.isOnline()) {
             return;
         }
         UUID uuid = player.getUniqueId();
-        if (isWarRestricted(uuid)) {
+        if (plugin.player(uuid) != player || (retry == 0 && recoveryJobs.get(uuid) == player)) return;
+        if (isWarRestricted(uuid) || localSnap.containsKey(uuid) || plugin.draftBusy(uuid) || plugin.battles().busy(uuid)) {
+            finishLoginCheck(player);
             return;
         }
+        beginLoginCheck(player);
+        recoveryJobs.put(uuid, player);
         plugin.async(() -> {
             KitService.PersistedEscrow escrow;
             try {
                 escrow = plugin.repo().loadWarEscrow(uuid);
             } catch (Exception e) {
                 plugin.getLogger().warning("查询工会战托管快照失败: " + e.getMessage());
+                if (retry < 2) plugin.syncDelayed(() -> {
+                    if (checkingLogin.get(uuid) == player) recoverPendingEscrow(player, retry + 1);
+                }, 40L);
                 return;
             }
             if (escrow == null) {
                 // 装备已归还但返程记录可能还在（例如战后玩家离线）：补一次送回。
-                maybeReturnAfterRecovery(player, uuid);
+                plugin.sync(() -> maybeReturnAfterRecovery(player, uuid));
                 return;
             }
             plugin.sync(() -> {
-                if (!player.isOnline() || isWarRestricted(uuid)) {
+                if (recoveryJobs.get(uuid) != player) return;
+                if (!player.isOnline() || plugin.player(uuid) != player || isWarRestricted(uuid)
+                        || localSnap.containsKey(uuid) || plugin.draftBusy(uuid) || plugin.battles().busy(uuid)) {
+                    finishLoginCheck(player);
                     return;
                 }
                 UUID sparrowId = escrow.sparrowSnapshotId();
                 KitService.Snapshot fallback = escrow.toSnapshot();
                 if (sparrowId != null && plugin.sparrow() != null && plugin.sparrow().available()) {
+                    if (!restoringGear.add(uuid)) return;
                     plugin.sparrow().restore(uuid, sparrowId).whenComplete((ok, ex) -> {
                         plugin.sparrow().unpin(sparrowId);
                         plugin.sync(() -> {
-                            if (!player.isOnline() || isWarRestricted(uuid)) return;
+                            restoringGear.remove(uuid);
+                            if (!player.isOnline() || plugin.player(uuid) != player || recoveryJobs.get(uuid) != player
+                                    || isWarRestricted(uuid) || plugin.draftBusy(uuid)) {
+                                finishLoginCheck(player);
+                                return;
+                            }
                             if (!Boolean.TRUE.equals(ok)) {
                                 if (fallback != null) {
                                     plugin.kits().restore(player, fallback, false);
@@ -5404,7 +5515,7 @@ public final class WarManager implements GuildModule {
                                 plugin.kits().clearCraftingGrid(player);
                                 player.setItemOnCursor(null);
                             }
-                            deleteEscrowAsync(uuid);
+                            deleteEscrowAsync(uuid, new EscrowKey(escrow.warId(), escrow.createdAt()));
                             clearStaleInvulnerability(player);
                             maybeReturnAfterRecovery(player, uuid);
                             plugin.getLogger().info("已为玩家 " + player.getName() + " 恢复未归还的工会战托管装备（SparrowSync）。");
@@ -5412,7 +5523,7 @@ public final class WarManager implements GuildModule {
                     });
                 } else if (fallback != null) {
                     plugin.kits().restore(player, fallback, false);
-                    deleteEscrowAsync(uuid);
+                    deleteEscrowAsync(uuid, new EscrowKey(escrow.warId(), escrow.createdAt()));
                     clearStaleInvulnerability(player);
                     maybeReturnAfterRecovery(player, uuid);
                     plugin.getLogger().info("已为玩家 " + player.getName() + " 恢复未归还的工会战托管装备（本地持久化快照）。");
@@ -5426,8 +5537,11 @@ public final class WarManager implements GuildModule {
 
     /** 崩溃恢复/异常掉线后：如果存在跨服出发地记录，把玩家送回原服原坐标。 */
     private void maybeReturnAfterRecovery(Player player, UUID uuid) {
-        if (player == null || !player.isOnline() || isWarRestricted(uuid) || returning.contains(uuid)
+        if (recoveryJobs.get(uuid) != player) return;
+        if (!player.isOnline() || plugin.player(uuid) != player || isWarRestricted(uuid)
+                || plugin.draftBusy(uuid) || plugin.battles().busy(uuid) || returning.contains(uuid)
                 || plugin.bus() == null || !plugin.bus().isReady()) {
+            finishLoginCheck(player);
             return;
         }
         plugin.async(() -> {
@@ -5435,14 +5549,15 @@ public final class WarManager implements GuildModule {
             try {
                 origin = plugin.repo().loadWarOrigin(uuid);
             } catch (Exception e) {
+                plugin.sync(() -> finishLoginCheck(player));
                 plugin.getLogger().warning("读取跨服返程记录失败: " + e.getMessage());
                 return;
             }
-            if (origin == null) {
-                return;
-            }
             plugin.sync(() -> {
-                if (!player.isOnline() || isWarRestricted(uuid)) {
+                if (recoveryJobs.get(uuid) != player) return;
+                finishLoginCheck(player);
+                if (origin == null || !player.isOnline() || plugin.player(uuid) != player
+                        || isWarRestricted(uuid) || plugin.draftBusy(uuid) || plugin.battles().busy(uuid)) {
                     return;
                 }
                 GuildWar originWar = session(origin.warId()) == null ? null : session(origin.warId()).war;
@@ -5538,9 +5653,16 @@ public final class WarManager implements GuildModule {
 
     /** 玩家退出服务器（未结束时）也需还原，避免统一装备残留。 */
     public void onPlayerQuit(Player player) {
+        delayedReturns.remove(player.getUniqueId());
+        remoteAccepts.remove(player.getUniqueId());
+        finishLoginCheck(player);
+        plugin.battles().clear(player.getUniqueId());
         UUID uuid = player.getUniqueId();
         unfreezePlayer(player);
         hideWarBar(player);
+        // 登录后尚未重新入场就再次退出，不得清掉上一连接保留的重连名单。
+        if (!sideOf.containsKey(uuid) && !spectators.contains(uuid)
+                && !sparrowSnap.containsKey(uuid) && !localSnap.containsKey(uuid)) return;
         GuildWar war = warOfPlayer(uuid);
         String side = sideOf.remove(uuid);
         unbindPlayer(uuid, war);
@@ -5704,14 +5826,14 @@ public final class WarManager implements GuildModule {
             WarMode mode = modeOf(war);
             plugin.syncDelayed(() -> {
                 if (session(war) == null || war.state() != WarState.ACTIVE || eliminated.contains(uuid)
-                        || !victim.isOnline()) {
+                        || !victim.isOnline() || plugin.player(uuid) != victim || warOfPlayer(uuid) != war
+                        || !isInWar(uuid) || !localSnap.containsKey(uuid)) {
                     return;
                 }
                 spectators.remove(uuid);
                 handledLethal.remove(uuid);
                 victim.setGameMode(org.bukkit.GameMode.SURVIVAL);
-                plugin.kits().apply(victim, mode);
-                teleportToSpawn(victim, war, side);
+                if (!equipAndTeleport(victim, war, side, mode)) return;
                 if (plugin.fairHealth() != null) {
                     plugin.fairHealth().tick(victim, mode);
                 }
@@ -5820,8 +5942,7 @@ public final class WarManager implements GuildModule {
             return;
         }
         WarMode mode = modeOf(war);
-        plugin.kits().apply(player, mode);
-        teleportToSpawn(player, war, side);
+        if (!equipAndTeleport(player, war, side, mode)) return;
         if (plugin.fairHealth() != null) {
             plugin.fairHealth().tick(player, mode);
         }

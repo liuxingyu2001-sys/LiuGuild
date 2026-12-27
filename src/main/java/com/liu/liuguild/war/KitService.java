@@ -97,7 +97,42 @@ public final class KitService {
     /** 参赛前的状态快照，赛后完整还原（避免统一装备误删玩家原有物品）。 */
     public record Snapshot(ItemStack[] contents, ItemStack[] armor, ItemStack offhand,
                            Location location, GameMode gameMode, double health, int food,
-                           int level, float exp, java.util.List<PotionEffect> effects) {
+                           int level, float exp, java.util.List<PotionEffect> effects, LocalState local) {
+        // 持久化托管记录中没有这些字段，恢复旧记录时不猜测默认值。
+        public Snapshot(ItemStack[] contents, ItemStack[] armor, ItemStack offhand, Location location,
+                        GameMode gameMode, double health, int food, int level, float exp,
+                        java.util.List<PotionEffect> effects) {
+            this(contents, armor, offhand, location, gameMode, health, food, level, exp, effects, null);
+        }
+
+        void restoreLocal(Player player) {
+            if (local != null) local.restore(player);
+        }
+    }
+
+    /** 仅当前进程内有效。保留托管表格式，避免覆盖其他插件提供的最大生命属性。 */
+    public record LocalState(int slot, int totalExperience, float saturation, float exhaustion,
+                             float walkSpeed, float flySpeed, boolean allowFlight, boolean flying,
+                             boolean collidable, double absorption) {
+        static LocalState capture(Player player) {
+            return new LocalState(player.getInventory().getHeldItemSlot(), player.getTotalExperience(),
+                    player.getSaturation(), player.getExhaustion(), player.getWalkSpeed(), player.getFlySpeed(),
+                    player.getAllowFlight(), player.isFlying(), player.isCollidable(), player.getAbsorptionAmount());
+        }
+
+        void restore(Player player) {
+            player.getInventory().setHeldItemSlot(slot);
+            player.setTotalExperience(totalExperience);
+            player.setSaturation(saturation);
+            player.setExhaustion(exhaustion);
+            player.setWalkSpeed(walkSpeed);
+            player.setFlySpeed(flySpeed);
+            player.setAllowFlight(allowFlight);
+            if (allowFlight) player.setFlying(flying);
+            player.setCollidable(collidable);
+            player.setAbsorptionAmount(absorption);
+            player.setFallDistance(0f);
+        }
     }
 
     /** 持久化用的托管记录（数据库恢复用）。 */
@@ -151,7 +186,7 @@ public final class KitService {
         ItemStack offhand = player.getInventory().getItemInOffHand().clone();
         return new Snapshot(contents, armor, offhand, player.getLocation().clone(),
                 player.getGameMode(), player.getHealth(), player.getFoodLevel(),
-                player.getLevel(), player.getExp(), new java.util.ArrayList<>(player.getActivePotionEffects()));
+                player.getLevel(), player.getExp(), java.util.List.copyOf(player.getActivePotionEffects()), LocalState.capture(player));
     }
 
     /** 把 Snapshot 中的 36 格背包 + 4 格护甲 + 1 格副手编码成 41 槽位 Base64。 */
@@ -292,6 +327,7 @@ public final class KitService {
         if (!skipTeleport && snap.location() != null && snap.location().getWorld() != null) {
             player.teleport(snap.location());
         }
+        snap.restoreLocal(player);
         com.liu.liuguild.util.ApiCompat.setHealthSafely(player, snap.health());
     }
 

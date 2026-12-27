@@ -1540,13 +1540,15 @@ public final class GuildRepository {
     }
 
     /** Sparrow 快照采集是异步完成的，采集成功后补写 id（不改变托管内容）。 */
-    public void updateWarEscrowSparrowId(UUID playerUuid, UUID sparrowSnapshotId) throws SQLException {
+    public void updateWarEscrowSparrowId(UUID playerUuid, String warId, long createdAt, UUID sparrowSnapshotId) throws SQLException {
         String sql = "UPDATE `" + db.t("guild_war_escrow")
-                + "` SET `sparrow_snapshot_id`=? WHERE `player_uuid`=?";
+                + "` SET `sparrow_snapshot_id`=? WHERE `player_uuid`=? AND `war_id`=? AND `created_at`=?";
         try (Connection c = db.source().getConnection();
              PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setString(1, sparrowSnapshotId == null ? null : sparrowSnapshotId.toString());
             ps.setString(2, playerUuid.toString());
+            ps.setString(3, warId);
+            ps.setLong(4, createdAt);
             ps.executeUpdate();
         }
     }
@@ -1562,15 +1564,6 @@ public final class GuildRepository {
                 }
                 return mapWarEscrow(rs);
             }
-        }
-    }
-
-    public void deleteWarEscrow(UUID playerUuid) throws SQLException {
-        try (Connection c = db.source().getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "DELETE FROM `" + db.t("guild_war_escrow") + "` WHERE `player_uuid`=?")) {
-            ps.setString(1, playerUuid.toString());
-            ps.executeUpdate();
         }
     }
 
@@ -1639,6 +1632,17 @@ public final class GuildRepository {
                 return new WarOrigin(rs.getString(1), player, rs.getString(2), rs.getString(3),
                         rs.getDouble(4), rs.getDouble(5), rs.getDouble(6), rs.getFloat(7), rs.getFloat(8));
             }
+        }
+    }
+
+    public void deleteWarOrigin(UUID player, String warId) throws SQLException {
+        if (player == null || warId == null || warId.isBlank()) return;
+        try (Connection c = db.source().getConnection();
+             PreparedStatement ps = c.prepareStatement("DELETE FROM `" + db.t("guild_war_origins")
+                     + "` WHERE `player_uuid`=? AND `war_id`=?")) {
+            ps.setString(1, player.toString());
+            ps.setString(2, warId);
+            ps.executeUpdate();
         }
     }
 

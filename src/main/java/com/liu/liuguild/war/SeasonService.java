@@ -23,7 +23,8 @@ public final class SeasonService implements GuildModule, Listener {
     private final Map<String, LinkedHashMap<UUID, SeasonRepository.Entry>> pendingRegistrations = new HashMap<>();
     /** 已提交到串行 IO 队列、结果尚未回到主线程的赛事，避免同一轮询周期重复提交整批报名。 */
     private final Set<String> registrationSubmitting = new HashSet<>();
-    private final Map<UUID, KitService.Snapshot> snapshots = new HashMap<>();
+    private record SeasonSnapshot(KitService.Snapshot gear, long createdAt) {}
+    private final Map<UUID, SeasonSnapshot> snapshots = new HashMap<>();
     private final Map<UUID, SeasonRepository.Entry> participants = new LinkedHashMap<>();
     private final Set<UUID> capturedOnce = new HashSet<>();
     private final Set<UUID> capturing = new HashSet<>(), restoring = new HashSet<>(), waiting = new HashSet<>();
@@ -70,6 +71,10 @@ public final class SeasonService implements GuildModule, Listener {
         return configured!=null && configured.melee;
     }
     public boolean busy() { return current!=null; }
+    private final Set<UUID> pendingTravel = new HashSet<>();
+
+    public boolean pendingTravel(UUID id) { return pendingTravel.contains(id); }
+
     public boolean restricted(UUID id) { return participants.containsKey(id) || capturing.contains(id) || restoring.contains(id); }
     /** 是否仍在赛事名单内（准备/战斗/等待复活/已淘汰待返程），用于屏蔽外部药水效果。 */
     public boolean isFighting(UUID id) { return id != null && participants.containsKey(id); }
@@ -233,6 +238,14 @@ public final class SeasonService implements GuildModule, Listener {
                         polling=false;
                         if(!running) return;
                         Set<String> activeEvents=new HashSet<>();
+                        pendingTravel.clear();
+                        for(var entry:returns) pendingTravel.add(entry.player());
+                        for(var event:events) {
+                            if(!"PREPARING".equals(event.state())) continue;
+                            for(var entry:entries.getOrDefault(event.id(),List.of())) {
+                                if("REGISTERED".equals(entry.state())) pendingTravel.add(entry.player());
+                            }
+                        }
                         for(var event:events) activeEvents.add(event.id());
                         pendingRegistrations.keySet().removeIf(id -> !activeEvents.contains(id));
                         if(current!=null && hosted!=null && current.id().equals(hosted.id())
@@ -333,7 +346,7 @@ public final class SeasonService implements GuildModule, Listener {
         List<SeasonRepository.Entry> registrations=new ArrayList<>();
         for(var guild:plugin.guilds().all()) {
             if(guild.level()<selected.minLevel || plugin.war().warOf(guild.id())!=null) continue;
-            List<Player> players=plugin.guilds().onlineMembers(guild).stream().filter(p -> p.hasPermission("liuguild.war") && !plugin.war().isWarRestricted(p.getUniqueId())).sorted(Comparator.comparing(Player::getUniqueId)).toList();
+            List<Player> players=plugin.guilds().onlineMembers(guild).stream().filter(p -> p.hasPermission("liuguild.war") && !plugin.draftBusy(p.getUniqueId()) && !plugin.war().isWarRestricted(p.getUniqueId())).sorted(Comparator.comparing(Player::getUniqueId)).toList();
             // 最低人数在承办服汇总后检查，支持成员分散在多个子服。
             for(Player p:players) {
                 Location loc=p.getLocation();
@@ -394,12 +407,14 @@ public final class SeasonService implements GuildModule, Listener {
         });
     }
     private void transfer(Player player,String host) {
+        if(plugin.draftBusy(player.getUniqueId())) return;
         long now=System.currentTimeMillis();
         if(now-transferCooldown.getOrDefault(player.getUniqueId(),0L)<10000) return;
         transferCooldown.put(player.getUniqueId(),now);
         if(plugin.bus()!=null && plugin.bus().transfer()!=null) plugin.bus().transfer().connect(player,host);
     }
     private void admit(Player player,SeasonRepository.Entry entry,List<SeasonRepository.Entry> all) {
+        if(plugin.draftBusy(player.getUniqueId())) return;
         if(plugin.war().isWarRestricted(player.getUniqueId())) return;
         if(System.currentTimeMillis()-arrivals.getOrDefault(player.getUniqueId(),0L)<3000) return;
         if(plugin.sparrow()!=null && !plugin.sparrow().playerReady(player.getUniqueId())) return;
@@ -412,6 +427,8 @@ public final class SeasonService implements GuildModule, Listener {
         if (plugin.warPets() != null) plugin.warPets().enforce(player);
         if (plugin.mcmmo() != null) plugin.mcmmo().enforce(player);
         plugin.gui().closeMenu(player);
+        plugin.kits().closeTransientInventory(player);
+        plugin.kits().flushCraftingGrid(player);
         if(plugin.buffs()!=null) plugin.buffs().suspend(player);
         KitService.Snapshot snap=plugin.kits().snapshot(player);
         if (snap == null || snap.location() == null) {
@@ -468,7 +485,7 @@ public final class SeasonService implements GuildModule, Listener {
                         discardUnappliedEscrow(entry, escrow.createdAt(), player);
                         return;
                     }
-                    snapshots.put(entry.player(),snap); participants.put(entry.player(),entry);
+                    snapshots.put(entry.player(),new SeasonSnapshot(snap,escrow.createdAt())); participants.put(entry.player(),entry);
                     applyFairHealth(player);
                     if(!teleportSpawn(player,entry.guild(),all)) { restore(player,entry,false); return; }
                     try { plugin.kits().apply(player,mode); }
@@ -702,19 +719,19 @@ public final class SeasonService implements GuildModule, Listener {
     }
     private void restore(Player p,SeasonRepository.Entry entry,boolean quitting) {
         if(!quitting && !playerReady(entry.player())) return;
-        KitService.Snapshot snap=snapshots.remove(entry.player());
+        SeasonSnapshot snap=snapshots.remove(entry.player());
         participants.remove(entry.player()); waiting.remove(entry.player());
         // 先恢复蟠桃血量属性，再按快照还原血量，避免快照血量被压制后的上限截断。
         clearFairHealth(p,entry.player());
         if(snap==null) return;
         restoring.add(entry.player());
         try {
-            plugin.kits().restore(p,snap,true);
+            plugin.kits().restore(p,snap.gear(),true);
             releaseInvulnerability(p);
             if(bar!=null) bar.removePlayer(p);
             submit(() -> {
                 try {
-                    plugin.repo().deleteWarEscrow(entry.player());
+                    plugin.repo().deleteWarEscrow(entry.player(),entry.event(),snap.createdAt());
                     repo.entryState(entry.event(),entry.player(),"LEFT");
                     if(running) plugin.sync(() -> { restoring.remove(entry.player()); });
                 } catch(Exception e) { failure(e); plugin.sync(() -> restoring.remove(entry.player())); }
@@ -726,7 +743,7 @@ public final class SeasonService implements GuildModule, Listener {
     }
     private void returnPlayer(SeasonRepository.Entry entry) {
         Player p=Bukkit.getPlayer(entry.player());
-        if(p==null || p.isDead() || restricted(entry.player()) || restoring.contains(entry.player()) || plugin.war().isWarRestricted(entry.player())) return;
+        if(p==null || plugin.draftBusy(entry.player()) || p.isDead() || restricted(entry.player()) || restoring.contains(entry.player()) || plugin.war().isWarRestricted(entry.player())) return;
         if(plugin.sparrow()!=null && !plugin.sparrow().playerReady(entry.player())) return;
         // 重启前可能残留无敌标记；返程再慢也必须能被兜底清除，不能无限期保持无敌。
         notePendingInvulnerability(p);
@@ -742,10 +759,10 @@ public final class SeasonService implements GuildModule, Listener {
                 if(plugin.repo().loadWarEscrow(entry.player())!=null) { plugin.sync(() -> {
                     plugin.war().recoverPendingEscrow(p);
                     // 恢复模块异步完成后才继续返程；这里只解除本插件的临时无敌。
-                    plugin.syncDelayed(() -> { if(p.isOnline() && !restricted(entry.player())) releaseInvulnerability(p); },20);
+                    plugin.syncDelayed(() -> { if(p.isOnline() && !restricted(entry.player()) && !plugin.draftBusy(entry.player())) releaseInvulnerability(p); },20);
                 }); return; }
                 plugin.sync(() -> {
-                    if(!p.isOnline() || restricted(entry.player())) return;
+                    if(!p.isOnline() || restricted(entry.player()) || plugin.draftBusy(entry.player())) return;
                     if(!plugin.war().isHostServer(entry.source())) {
                         transferCooldown.remove(entry.player()); transfer(p,entry.source()); return;
                     }

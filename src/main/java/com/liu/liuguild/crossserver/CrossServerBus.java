@@ -706,33 +706,18 @@ public final class CrossServerBus {
     }
 
     /** 消费掉线重连标记；返回 warId，未命中返回 null。 */
-    public String consumeWarReconnect(UUID uuid) {
-        if (uuid == null) {
+    public String consumeWarReconnect(UUID uuid, String expectedWar) {
+        if (uuid == null || expectedWar == null || expectedWar.isBlank()) {
             return null;
         }
-        return bridge.withJedis(jedis -> {
-            String key = bridge.keyWarReconnect(uuid);
-            String value = jedis.get(key);
-            if (value != null) {
-                jedis.del(key);
-            }
-            return value;
-        });
+        return bridge.withJedis(jedis -> (String) jedis.eval(
+                "local v=redis.call('get',KEYS[1]); if v==ARGV[1] then redis.call('del',KEYS[1]); return v end; return false",
+                List.of(bridge.keyWarReconnect(uuid)), List.of(expectedWar)));
     }
 
-    /** 清理重连标记（同服自动重连成功后调用）。 */
-    public void clearWarReconnect(UUID uuid) {
-        if (uuid == null) {
-            return;
-        }
-        bridge.withJedis(jedis -> {
-            jedis.del(bridge.keyWarReconnect(uuid));
-            return null;
-        });
-    }
-
-    public boolean setPendingWar(UUID uuid, String warId) {
-        return setPendingWar(uuid, warId, null, null, 0, 0, 0, 0, 0);
+    public void clearWarReconnect(UUID uuid, String warId) {
+        if (uuid != null && warId != null) bridge.withJedis(jedis -> jedis.eval(
+                COMPARE_DEL_SCRIPT, List.of(bridge.keyWarReconnect(uuid)), List.of(warId)));
     }
 
     /** 编码待入场标记；批量传送与单发共用，避免格式漂移。 */
@@ -744,45 +729,38 @@ public final class CrossServerBus {
                 + (sourceServer == null ? "" : UNIT + x + UNIT + y + UNIT + z + UNIT + yaw + UNIT + pitch);
     }
 
-    /**
-     * 写「待入场」标记，并带上出发服与坐标（供赛后跨服返程）。
-     * 值格式：{@code warId UNIT sourceServer UNIT world UNIT x UNIT y UNIT z UNIT yaw UNIT pitch}。
-     */
-    public boolean setPendingWar(UUID uuid, String warId, String sourceServer, String world,
-                                 double x, double y, double z, float yaw, float pitch) {
-        String value = pendingWarValue(warId, sourceServer, world, x, y, z, yaw, pitch);
-        Boolean ok = bridge.withJedis(jedis -> {
-            jedis.setex(bridge.keyWarPending(uuid), 180, value);
-            return Boolean.TRUE;
-        });
-        return Boolean.TRUE.equals(ok);
-    }
+    public enum Route { WAR, RETURN, ARENA, SPECTATE }
 
-    /** 清除待入场标记（代理传送失败/超时，避免玩家普通进服时被误拉进工会战）。 */
-    public boolean deletePendingWar(UUID uuid) {
-        if (uuid == null) {
-            return false;
+    // 原字段保持在前，附加目的服和唯一请求号，旧超时任务不能清除同场重试。
+    public static String ticket(String target, String payload) {
+        if (target == null || target.isBlank() || target.indexOf(REC) >= 0) {
+            throw new IllegalArgumentException("缺少有效的代理目的服");
         }
-        Boolean ok = bridge.withJedis(jedis -> {
-            jedis.del(bridge.keyWarPending(uuid));
-            return Boolean.TRUE;
-        });
-        return Boolean.TRUE.equals(ok);
+        return payload + UNIT + REC + target + REC + UUID.randomUUID();
     }
 
-    /**
-     * 批量写入待入场标记：一次 pipeline 只付 1 个 RTT。
-     * 自动入场会一次转移整会成员，逐个 SETEX 会把延迟乘以人数。
-     */
-    /** 写跨服旁观标记（与待入场格式相同，但接入后按旁观处理）。 */
-    public boolean setPendingSpectate(UUID uuid, String warId, String sourceServer, String world,
-                                      double x, double y, double z, float yaw, float pitch) {
-        String value = pendingWarValue(warId, sourceServer, world, x, y, z, yaw, pitch);
-        Boolean ok = bridge.withJedis(jedis -> {
-            jedis.setex(bridge.keyWarSpectate(uuid), 180, value);
-            return Boolean.TRUE;
-        });
-        return Boolean.TRUE.equals(ok);
+    private String markerKey(Route route, UUID id) {
+        return switch (route) {
+            case WAR -> bridge.keyWarPending(id);
+            case RETURN -> bridge.keyWarReturn(id);
+            case ARENA -> bridge.keyArenaPending(id);
+            case SPECTATE -> bridge.keyWarSpectate(id);
+        };
+    }
+
+    public boolean writeTicket(Route route, UUID id, String value) {
+        return "OK".equals(bridge.withJedis(jedis ->
+                jedis.setex(markerKey(route, id), route == Route.RETURN ? 300 : 180, value)));
+    }
+
+    public void cancelTicket(Route route, UUID id, String value) {
+        if (value == null) return;
+        bridge.withJedis(jedis -> jedis.eval(COMPARE_DEL_SCRIPT,
+                List.of(markerKey(route, id)), List.of(value)));
+    }
+
+    public static String returnValue(String world, double x, double y, double z, float yaw, float pitch) {
+        return (world == null ? "" : world) + UNIT + x + UNIT + y + UNIT + z + UNIT + yaw + UNIT + pitch;
     }
 
     public boolean setPendingWars(Map<UUID, String> pendingByPlayer) {
@@ -791,54 +769,54 @@ public final class CrossServerBus {
         }
         Boolean ok = bridge.withJedis(jedis -> {
             redis.clients.jedis.Pipeline pipe = jedis.pipelined();
+            List<redis.clients.jedis.Response<String>> writes = new ArrayList<>();
             for (Map.Entry<UUID, String> e : pendingByPlayer.entrySet()) {
-                pipe.setex(bridge.keyWarPending(e.getKey()), 180, e.getValue());
+                writes.add(pipe.setex(bridge.keyWarPending(e.getKey()), 180, e.getValue()));
             }
             pipe.sync();
-            return Boolean.TRUE;
+            return writes.stream().allMatch(response -> "OK".equals(response.get()));
         });
         return Boolean.TRUE.equals(ok);
     }
 
-    /**
-     * 一次 pipeline 消费玩家接入时的全部待处理标记：待入场、赛后返程、竞技场传送。
-     *
-     * @return 长度为 3 的数组，依次为 war / return / arena，未命中为 null
-     */
+    // 仅目的服能领取；旧版未标记目的服的数据仍按原规则处理。Lua false 保留空槽。
+    private static final String TAKE_TICKETS = """
+            local result = {}
+            local sep = string.char(31,30)
+            for i,key in ipairs(KEYS) do
+                local v = redis.call('get',key)
+                result[i] = false
+                if v then
+                    local pos = string.find(v,sep,1,true)
+                    local target = ''
+                    if pos then
+                        local stop = string.find(v,string.char(30),pos+2,true)
+                        if stop then target = string.lower(string.sub(v,pos+2,stop-1)) end
+                    end
+                    if not pos or (target ~= '' and (target == ARGV[1] or target == ARGV[2])) then
+                        result[i] = pos and string.sub(v,1,pos-1) or v
+                        redis.call('del',key)
+                    end
+                end
+            end
+            return result
+            """;
+
+    /** 返回入场、返程、管理员传送、观战四个槽位，Redis 不可用时返回空数组。 */
     public String[] consumePendingMarkers(UUID uuid) {
-        return bridge.withJedis(jedis -> {
-            redis.clients.jedis.Pipeline pipe = jedis.pipelined();
-            redis.clients.jedis.Response<String> war = pipe.get(bridge.keyWarPending(uuid));
-            pipe.del(bridge.keyWarPending(uuid));
-            redis.clients.jedis.Response<String> ret = pipe.get(bridge.keyWarReturn(uuid));
-            pipe.del(bridge.keyWarReturn(uuid));
-            redis.clients.jedis.Response<String> arena = pipe.get(bridge.keyArenaPending(uuid));
-            pipe.del(bridge.keyArenaPending(uuid));
-            redis.clients.jedis.Response<String> spectate = pipe.get(bridge.keyWarSpectate(uuid));
-            pipe.del(bridge.keyWarSpectate(uuid));
-            pipe.sync();
-            return new String[]{war.get(), ret.get(), arena.get(), spectate.get()};
-        });
-    }
-
-    /** 写赛后返程目的地标记（世界 + 坐标），由目的服在玩家接入时消费。 */
-    public boolean setPendingReturn(UUID uuid, String world, double x, double y, double z, float yaw, float pitch) {
-        String value = (world == null ? "" : world) + UNIT + x + UNIT + y + UNIT + z + UNIT + yaw + UNIT + pitch;
-        Boolean ok = bridge.withJedis(jedis -> {
-            jedis.setex(bridge.keyWarReturn(uuid), 300, value);
-            return Boolean.TRUE;
-        });
-        return Boolean.TRUE.equals(ok);
-    }
-
-    public String consumePendingReturn(UUID uuid) {
-        return bridge.withJedis(jedis -> {
-            String v = jedis.get(bridge.keyWarReturn(uuid));
-            if (v != null) {
-                jedis.del(bridge.keyWarReturn(uuid));
-            }
-            return v;
-        });
+        String proxy = transfer == null ? null : transfer.proxyName();
+        String server = conf.serverId == null ? "" : conf.serverId;
+        Object raw = bridge.withJedis(jedis -> jedis.eval(TAKE_TICKETS,
+                List.of(bridge.keyWarPending(uuid), bridge.keyWarReturn(uuid),
+                        bridge.keyArenaPending(uuid), bridge.keyWarSpectate(uuid)),
+                List.of(server.toLowerCase(java.util.Locale.ROOT),
+                        proxy == null ? "" : proxy.toLowerCase(java.util.Locale.ROOT))));
+        if (!(raw instanceof List<?> values) || values.size() != 4) return new String[0];
+        String[] result = new String[4];
+        for (int i = 0; i < result.length; i++) {
+            if (values.get(i) instanceof String value) result[i] = value;
+        }
+        return result;
     }
 
     /** 承办服是否正在承办比赛/赛事（由承办服续期）。 */
@@ -867,35 +845,6 @@ public final class CrossServerBus {
         bridge.withJedis(jedis -> {
             jedis.del(bridge.keyWarHost(host));
             return Boolean.TRUE;
-        });
-    }
-
-    public String consumePendingWar(UUID uuid) {
-        return bridge.withJedis(jedis -> {
-            String v = jedis.get(bridge.keyWarPending(uuid));
-            if (v != null) {
-                jedis.del(bridge.keyWarPending(uuid));
-            }
-            return v;
-        });
-    }
-
-    /** 跨服竞技场传送：出发服写标记，承办服入职后消费并传送到场地。 */
-    public boolean setPendingArena(UUID uuid, String arenaId) {
-        Boolean ok = bridge.withJedis(jedis -> {
-            jedis.setex(bridge.keyArenaPending(uuid), 180, arenaId);
-            return Boolean.TRUE;
-        });
-        return Boolean.TRUE.equals(ok);
-    }
-
-    public String consumePendingArena(UUID uuid) {
-        return bridge.withJedis(jedis -> {
-            String v = jedis.get(bridge.keyArenaPending(uuid));
-            if (v != null) {
-                jedis.del(bridge.keyArenaPending(uuid));
-            }
-            return v;
         });
     }
 

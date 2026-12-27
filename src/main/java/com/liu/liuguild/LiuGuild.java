@@ -51,6 +51,19 @@ import java.util.function.Supplier;
  * 均以反射方式访问，缺失时对应功能自动降级，不影响启动。</p>
  */
 public final class LiuGuild extends JavaPlugin {
+    private final com.liu.liuguild.hook.BattleGate battles = new com.liu.liuguild.hook.BattleGate(this);
+
+    public com.liu.liuguild.hook.BattleGate battles() { return battles; }
+
+    /** CombatDraft 通过反射读取，仅返回本服状态。 */
+    public String battleStatus(UUID id) {
+        return battles.busy(id) ? "BUSY" : war.battleStatus(id);
+    }
+
+    public boolean draftBusy(UUID id) {
+        return !"FREE".equals(battles.peer(id));
+    }
+
 
     private static LiuGuild instance;
 

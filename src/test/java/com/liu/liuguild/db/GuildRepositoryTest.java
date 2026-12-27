@@ -826,6 +826,8 @@ class GuildRepositoryTest {
         // 同一玩家再次参赛：一人一条，最后一场覆盖。
         repo.saveWarOrigin(new WarOrigin("war-2", player, "fb", "world_nether", 0, 70, 0, 0f, 0f));
         assertEquals("war-2", repo.loadWarOrigin(player).warId());
+        repo.deleteWarOrigin(player, "war-1");
+        assertEquals("war-2", repo.loadWarOrigin(player).warId());
 
         assertTrue(repo.purgeWarOriginsBefore(System.currentTimeMillis() + 1000L) >= 1);
         assertNull(repo.loadWarOrigin(player));
@@ -1036,6 +1038,14 @@ class GuildRepositoryTest {
         assertEquals("first", repo.loadWarEscrow(player).itemsData());
         repo.deleteWarEscrow(player, "war-1", now);
         assertNull(repo.loadWarEscrow(player));
+        assertTrue(repo.saveWarEscrow(second));
+        UUID sparrow = UUID.randomUUID();
+        repo.updateWarEscrowSparrowId(player, "war-1", now, sparrow);
+        repo.updateWarEscrowSparrowId(player, "war-2", now, sparrow);
+        repo.deleteWarEscrow(player, "war-2", now);
+        assertNull(repo.loadWarEscrow(player).sparrowSnapshotId());
+        repo.updateWarEscrowSparrowId(player, "war-2", now + 1, sparrow);
+        assertEquals(sparrow, repo.loadWarEscrow(player).sparrowSnapshotId());
     }
 
     @Test
