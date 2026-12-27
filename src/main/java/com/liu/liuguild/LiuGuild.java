@@ -56,6 +56,10 @@ public final class LiuGuild extends JavaPlugin {
 
     private ConfigManager configManager;
     private Database database;
+    private com.liu.liuguild.guild.PaymentService payments;
+    private BukkitTask paymentTask;
+    private BukkitTask warHookTask;
+    public com.liu.liuguild.guild.PaymentService payments() { return payments; }
     private GuildRepository repo;
     private com.liu.liuguild.audit.GuildAuditService audit;
     private com.liu.liuguild.mail.MailService mail;
@@ -213,9 +217,17 @@ public final class LiuGuild extends JavaPlugin {
         modules.enableAll();
         bus.startAsync();
 
+        payments = new com.liu.liuguild.guild.PaymentService(this);
+        paymentTask = getServer().getScheduler().runTaskTimer(this, () -> payments.recover(false), 2400L, 2400L);
+        payments.recover(true);
         new com.liu.liuguild.listener.GuildTaskListener(this).start();
         if (mcmmo != null) mcmmo.register();
         if (warPets != null) warPets.register();
+        // 普通战关闭或热重载停掉其 tick 时，赛季仍需屏蔽，离场玩家仍需解除权限。
+        warHookTask = getServer().getScheduler().runTaskTimer(this, () -> {
+            if (mcmmo != null) mcmmo.tick();
+            if (warPets != null) warPets.enforceWarPlayers();
+        }, 20L, 20L);
         guildChat = new GuildChatHook(this);
         guildChat.start();
         if (mail != null) {
@@ -252,6 +264,8 @@ public final class LiuGuild extends JavaPlugin {
         if (guildChat != null) guildChat.close();
         if (packetEvents != null) packetEvents.close();
         if (sparrowUi != null) sparrowUi.clearSessions();
+        if (warHookTask != null) warHookTask.cancel();
+        if (mcmmo != null) mcmmo.close();
         if (luckPerms != null) luckPerms.unregister();
         // 先释放仓库跨服锁（此时 Redis 还活着），再停跨服总线、拆模块。
         // 反过来会在 disable 期间对已关闭的 Redis 连接发请求，或把锁留到 TTL 超时。
@@ -268,6 +282,7 @@ public final class LiuGuild extends JavaPlugin {
         if (fairHealth != null) {
             fairHealth.endAll();
         }
+        if (paymentTask != null) paymentTask.cancel();
         if (heartbeatTask != null) {
             heartbeatTask.cancel();
         }
@@ -918,7 +933,8 @@ public final class LiuGuild extends JavaPlugin {
                 + hook("NotBounties", notBounties != null && notBounties.available())
                 + hook("HuskHomes", guildHome != null && guildHome.available())
                 + hook("mcMMO", mcmmo != null && mcmmo.available())
-                + hook("Pet", warPets != null && warPets.available())
+                + hook("MyPet", warPets != null && warPets.myPetAvailable())
+                + hook("MCPets/LiuPets", warPets != null && warPets.mcPetsAvailable())
                 + hook("SparrowUI", sparrowUi != null && sparrowUi.enabled())
                 + hook("PacketEvents", packetEvents != null && packetEvents.available()));
         out.add("&7PlayerTitle 公会称号: &f" + (guildNameTitle == null ? "未装配"

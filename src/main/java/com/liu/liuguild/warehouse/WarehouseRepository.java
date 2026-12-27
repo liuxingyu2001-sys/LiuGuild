@@ -5,13 +5,15 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 
 /** 数量与 NBT 分离，版本条件写入防止过期会话覆盖新仓库。所有调用走异步路径。 */
 public final class WarehouseRepository {
     public record Stored(String itemData, long amount) { }
     public record Snapshot(long version, Map<Integer, Stored> items) { }
     /** 仓库内容与玩家背包之间的崩溃恢复记录。 */
-    public record Pending(String guildId, String sessionToken, long expectedVersion, String beforeItems, String afterItems) { }
+    public record Pending(String guildId, String opId, String phase, String beforeItems, String afterItems) { }
+    public record Transfer(UUID player, String session, String opId, String before, String after) { }
     private final Database db;
     public WarehouseRepository(Database db) { this.db = db; }
 
@@ -56,6 +58,11 @@ public final class WarehouseRepository {
 
     /** 每次存取都持久化，只有版本一致的会话能提交。失败完整回滚，包括版本。 */
     public boolean save(String guildId, long version, Map<Integer, Stored> items) throws SQLException {
+        return save(guildId, version, items, null, false);
+    }
+
+    public boolean save(String guildId, long version, Map<Integer, Stored> items,
+                        Transfer transfer, boolean rollback) throws SQLException {
         try (Connection c = db.source().getConnection()) {
             c.setAutoCommit(false);
             try {
@@ -97,6 +104,16 @@ public final class WarehouseRepository {
                     ps.setString(1, guildId);
                     ps.setInt(2, maxSlot);
                     ps.executeUpdate();
+                }
+                if (transfer != null) {
+                    if (rollback) {
+                        if (!deletePending(c, transfer.player(), transfer.opId())) {
+                            c.rollback();
+                            return false;
+                        }
+                    } else {
+                        insertPending(c, guildId, version, transfer);
+                    }
                 }
                 c.commit();
                 return true;
@@ -207,59 +224,69 @@ public final class WarehouseRepository {
         try (var c = db.source().getConnection()) {
             c.setAutoCommit(false);
             try {
-                if (!guard(c, id)) { c.rollback(); return false; }
-                if (!admin) {
-                    try (var ps = c.prepareStatement("SELECT `rank` FROM `" + db.t("guild_members") + "` WHERE `guild_id`=? AND `player_uuid`=?")) {
-                        ps.setString(1, id); ps.setString(2, actor.toString());
-                        try (var rs = ps.executeQuery()) {
-                            if (!rs.next() || !com.liu.liuguild.model.GuildRank.parse(rs.getString(1)).atLeast(s.manageRank)) {
-                                c.rollback(); return false;
-                            }
-                        }
-                    }
-                }
-                long now = System.currentTimeMillis();
-                int level, permanent; long levelExpiry, expiry;
-                try (var ps = c.prepareStatement("SELECT `warehouse_level`,`warehouse_permanent_level`,`warehouse_level_expires_at`,`warehouse_expires_at` FROM `" + db.t("guilds") + "` WHERE `guild_id`=?")) {
-                    ps.setString(1, id);
-                    try (var rs = ps.executeQuery()) {
-                        if (!rs.next()) { c.rollback(); return false; }
-                        level = rs.getInt(1); permanent = rs.getInt(2); levelExpiry = rs.getLong(3); expiry = rs.getLong(4);
-                    }
-                }
-                if (levelExpiry == 0) permanent = Math.max(permanent, level);
-                if (levelExpiry > 0 && levelExpiry <= now) level = permanent;
-                if (level != expectedLevel || expiry != expectedExpiry) { c.rollback(); return false; }
-                expire(c, id, s, now);
-                if (s.requireRent && s.expiredRetentionDays >= 0 && expiry > 0 && expiry != Long.MAX_VALUE
-                        && now >= expiry && now - expiry >= s.expiredRetentionDays * 86400000L) expiry = 0;
-                if (upgrade) {
-                    var next = s.levels.get(level + 1);
-                    if (next == null || !next.price().equals(price)) { c.rollback(); return false; }
-                    level++;
-                    levelExpiry = next.permanent() ? 0 : now + next.days() * 86400000L;
-                    if (next.permanent()) permanent = level;
-                } else {
-                    if (!s.requireRent || expiry == Long.MAX_VALUE || days < 0) { c.rollback(); return false; }
-                    var expectedPrice = days == 0 ? s.permanentPrice : new com.liu.liuguild.config.WarehouseSettings.Price(
-                            s.rentPrice.currency(), Math.multiplyExact(s.rentPrice.amount(), days));
-                    if (!price.equals(expectedPrice)) { c.rollback(); return false; }
-                    expiry = days == 0 ? Long.MAX_VALUE : Math.addExact(Math.max(now, expiry), days * 86400000L);
-                    if (days != 0 && s.maxDays > 0 && expiry - now > s.maxDays * 86400000L) { c.rollback(); return false; }
-                }
-                String balance = switch (price.currency()) { case FUNDS -> "points"; case BANK -> "bank"; default -> null; };
-                if (balance != null) {
-                    try (var ps = c.prepareStatement("UPDATE `" + db.t("guilds") + "` SET `" + balance + "`=`" + balance + "`-? WHERE `guild_id`=? AND `" + balance + "`>=?")) {
-                        ps.setLong(1, price.amount()); ps.setString(2, id); ps.setLong(3, price.amount());
-                        if (ps.executeUpdate() != 1) { c.rollback(); return false; }
-                    }
-                }
-                try (var ps = c.prepareStatement("UPDATE `" + db.t("guilds") + "` SET `warehouse_level`=?,`warehouse_permanent_level`=?,`warehouse_level_expires_at`=?,`warehouse_expires_at`=? WHERE `guild_id`=?")) {
-                    ps.setInt(1, level); ps.setInt(2, permanent); ps.setLong(3, levelExpiry); ps.setLong(4, expiry); ps.setString(5, id); ps.executeUpdate();
-                }
-                c.commit(); return true;
+                boolean ok = purchase(c, id, actor, admin, s, upgrade, days, expectedLevel, expectedExpiry, price);
+                if (ok) c.commit(); else c.rollback();
+                return ok;
             } catch (Exception e) { c.rollback(); throw new SQLException("空间购买失败", e); }
         }
+    }
+
+    /** 外层负责提交，使外部扣款流水与权益同时落库。 */
+    public boolean purchase(Connection c, String id, UUID actor, boolean admin,
+                            com.liu.liuguild.config.WarehouseSettings s, boolean upgrade, int days,
+                            int expectedLevel, long expectedExpiry,
+                            com.liu.liuguild.config.WarehouseSettings.Price price) throws SQLException {
+        if (!guard(c, id)) return false;
+        if (!admin) {
+            try (var ps = c.prepareStatement("SELECT `rank` FROM `" + db.t("guild_members") + "` WHERE `guild_id`=? AND `player_uuid`=?")) {
+                ps.setString(1, id); ps.setString(2, actor.toString());
+                try (var rs = ps.executeQuery()) {
+                    if (!rs.next() || !com.liu.liuguild.model.GuildRank.parse(rs.getString(1)).atLeast(s.manageRank)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        long now = System.currentTimeMillis();
+        int level, permanent; long levelExpiry, expiry;
+        try (var ps = c.prepareStatement("SELECT `warehouse_level`,`warehouse_permanent_level`,`warehouse_level_expires_at`,`warehouse_expires_at` FROM `" + db.t("guilds") + "` WHERE `guild_id`=?")) {
+            ps.setString(1, id);
+            try (var rs = ps.executeQuery()) {
+                if (!rs.next()) return false;
+                level = rs.getInt(1); permanent = rs.getInt(2); levelExpiry = rs.getLong(3); expiry = rs.getLong(4);
+            }
+        }
+        if (levelExpiry == 0) permanent = Math.max(permanent, level);
+        if (levelExpiry > 0 && levelExpiry <= now) level = permanent;
+        if (level != expectedLevel || expiry != expectedExpiry) return false;
+        expire(c, id, s, now);
+        if (s.requireRent && s.expiredRetentionDays >= 0 && expiry > 0 && expiry != Long.MAX_VALUE
+                && now >= expiry && now - expiry >= s.expiredRetentionDays * 86400000L) expiry = 0;
+        if (upgrade) {
+            var next = s.levels.get(level + 1);
+            if (next == null || !next.price().equals(price)) return false;
+            level++;
+            levelExpiry = next.permanent() ? 0 : now + next.days() * 86400000L;
+            if (next.permanent()) permanent = level;
+        } else {
+            if (!s.requireRent || expiry == Long.MAX_VALUE || days < 0) return false;
+            var expectedPrice = days == 0 ? s.permanentPrice : new com.liu.liuguild.config.WarehouseSettings.Price(
+                    s.rentPrice.currency(), Math.multiplyExact(s.rentPrice.amount(), days));
+            if (!price.equals(expectedPrice)) return false;
+            expiry = days == 0 ? Long.MAX_VALUE : Math.addExact(Math.max(now, expiry), days * 86400000L);
+            if (days != 0 && s.maxDays > 0 && expiry - now > s.maxDays * 86400000L) return false;
+        }
+        String balance = switch (price.currency()) { case FUNDS -> "points"; case BANK -> "bank"; default -> null; };
+        if (balance != null) {
+            try (var ps = c.prepareStatement("UPDATE `" + db.t("guilds") + "` SET `" + balance + "`=`" + balance + "`-? WHERE `guild_id`=? AND `" + balance + "`>=?")) {
+                ps.setLong(1, price.amount()); ps.setString(2, id); ps.setLong(3, price.amount());
+                if (ps.executeUpdate() != 1) return false;
+            }
+        }
+        try (var ps = c.prepareStatement("UPDATE `" + db.t("guilds") + "` SET `warehouse_level`=?,`warehouse_permanent_level`=?,`warehouse_level_expires_at`=?,`warehouse_expires_at`=? WHERE `guild_id`=?")) {
+            ps.setInt(1, level); ps.setInt(2, permanent); ps.setLong(3, levelExpiry); ps.setLong(4, expiry); ps.setString(5, id); ps.executeUpdate();
+        }
+        return true;
     }
 
     /** 解散时同时递增版本，所有旧会话提交立即失效。 */
@@ -269,43 +296,57 @@ public final class WarehouseRepository {
     }
 
     /** 在写仓库前落一条交接记录；崩溃后据此继续/丢弃玩家背包变更。 */
-    public void savePending(java.util.UUID player, String guildId, String token, long expectedVersion,
-                            String beforeItems, String afterItems) throws SQLException {
-        String sql = db.isSqlite()
-                ? "INSERT INTO `" + db.t("guild_warehouse_pending") + "` (`player_uuid`,`guild_id`,`session_token`,`expected_version`,`before_items`,`after_items`,`created_at`) VALUES (?,?,?,?,?,?,?) "
-                        + "ON CONFLICT(`player_uuid`) DO UPDATE SET `guild_id`=excluded.`guild_id`,`session_token`=excluded.`session_token`,`expected_version`=excluded.`expected_version`,`before_items`=excluded.`before_items`,`after_items`=excluded.`after_items`,`created_at`=excluded.`created_at`"
-                : "INSERT INTO `" + db.t("guild_warehouse_pending") + "` (`player_uuid`,`guild_id`,`session_token`,`expected_version`,`before_items`,`after_items`,`created_at`) VALUES (?,?,?,?,?,?,?) "
-                        + "ON DUPLICATE KEY UPDATE `guild_id`=VALUES(`guild_id`),`session_token`=VALUES(`session_token`),`expected_version`=VALUES(`expected_version`),`before_items`=VALUES(`before_items`),`after_items`=VALUES(`after_items`),`created_at`=VALUES(`created_at`)";
-        try (Connection c = db.source().getConnection(); var ps = c.prepareStatement(sql)) {
-            ps.setString(1, player.toString());
-            ps.setString(2, guildId);
-            ps.setString(3, token);
-            ps.setLong(4, expectedVersion);
-            ps.setString(5, beforeItems);
-            ps.setString(6, afterItems);
+    private void insertPending(Connection c, String guild, long version, Transfer t) throws SQLException {
+        // player_uuid 主键阻止覆盖另一笔未完成交接。
+        try (var ps = c.prepareStatement("INSERT INTO `" + db.t("guild_warehouse_pending")
+                + "` (player_uuid,guild_id,session_token,expected_version,before_items,after_items,created_at,op_id,phase)"
+                + " VALUES (?,?,?,?,?,?,?,?,'READY')")) {
+            ps.setString(1, t.player().toString());
+            ps.setString(2, guild);
+            ps.setString(3, t.session());
+            ps.setLong(4, version);
+            ps.setString(5, t.before());
+            ps.setString(6, t.after());
             ps.setLong(7, System.currentTimeMillis());
+            ps.setString(8, t.opId());
             ps.executeUpdate();
         }
     }
 
-    public Pending loadPending(java.util.UUID player) throws SQLException {
-        String sql = "SELECT `guild_id`,`session_token`,`expected_version`,`before_items`,`after_items` FROM `"
-                + db.t("guild_warehouse_pending") + "` WHERE `player_uuid`=?";
-        try (Connection c = db.source().getConnection(); var ps = c.prepareStatement(sql)) {
+    public Pending loadPending(UUID player) throws SQLException {
+        try (var c = db.source().getConnection();
+             var ps = c.prepareStatement("SELECT guild_id,op_id,phase,before_items,after_items FROM `"
+                     + db.t("guild_warehouse_pending") + "` WHERE player_uuid=?")) {
             ps.setString(1, player.toString());
             try (var rs = ps.executeQuery()) {
-                return rs.next() ? new Pending(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4), rs.getString(5)) : null;
+                return rs.next() ? new Pending(rs.getString(1), rs.getString(2), rs.getString(3),
+                        rs.getString(4), rs.getString(5)) : null;
             }
         }
     }
 
-    public void deletePending(java.util.UUID player, String token) throws SQLException {
-        String sql = "DELETE FROM `" + db.t("guild_warehouse_pending") + "` WHERE `player_uuid`=?"
-                + (token == null ? "" : " AND `session_token`=?");
-        try (Connection c = db.source().getConnection(); var ps = c.prepareStatement(sql)) {
+    public boolean claim(UUID player, String opId) throws SQLException {
+        try (var c = db.source().getConnection();
+             var ps = c.prepareStatement("UPDATE `" + db.t("guild_warehouse_pending")
+                     + "` SET phase='APPLYING' WHERE player_uuid=? AND op_id=? AND phase='READY'")) {
             ps.setString(1, player.toString());
-            if (token != null) ps.setString(2, token);
-            ps.executeUpdate();
+            ps.setString(2, opId);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    public boolean deletePending(UUID player, String opId) throws SQLException {
+        try (var c = db.source().getConnection()) {
+            return deletePending(c, player, opId);
+        }
+    }
+
+    private boolean deletePending(Connection c, UUID player, String opId) throws SQLException {
+        try (var ps = c.prepareStatement("DELETE FROM `" + db.t("guild_warehouse_pending")
+                + "` WHERE player_uuid=? AND op_id=? AND phase='APPLYING'")) {
+            ps.setString(1, player.toString());
+            ps.setString(2, opId);
+            return ps.executeUpdate() == 1;
         }
     }
 }

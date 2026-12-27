@@ -1331,45 +1331,40 @@ public final class GuildManager {
             plugin.messages().send(player, "input-invalid-number");
             return false;
         }
-        if (!plugin.economy().withdraw(player, amount)) {
-            plugin.messages().send(player, "bank-money-insufficient");
-            return false;
-        }
-        changeBank(g.id(), credited).whenComplete((success, error) -> plugin.sync(() -> {
-            if (error != null || !Boolean.TRUE.equals(success)) {
-                if (!plugin.economy().deposit(player, amount)) {
-                    plugin.getLogger().severe("银行存款退款失败: 玩家=" + player.getUniqueId() + " 金额=" + amount);
-                }
-                plugin.messages().send(player, "bank-transaction-failed");
-                return;
-            }
-            GuildMember member = g.member(player.getUniqueId());
-            if (member != null) { member.addContributed(credited); saveMember(member); }
-            bankCompleted(player, g, credited, true);
-        }));
+        submitBank(player, g, (long) amount, credited);
         return true;
     }
 
     public boolean withdraw(Player player, Guild g, double amount) {
         if (!bankAccess(player, g, amount)) return false;
-        long debit = (long) amount;
-        changeBank(g.id(), -debit).whenComplete((success, error) -> plugin.sync(() -> {
-            if (error != null || !Boolean.TRUE.equals(success)) {
-                plugin.messages().send(player, "bank-insufficient");
-                return;
-            }
-            if (!plugin.economy().deposit(player, debit)) {
-                changeBank(g.id(), debit).whenComplete((refunded, refundError) -> {
-                    if (refundError != null || !Boolean.TRUE.equals(refunded)) {
-                        plugin.getLogger().severe("银行取款回滚失败: 工会=" + g.id() + " 玩家=" + player.getUniqueId() + " 金额=" + debit);
-                    }
-                });
-                plugin.messages().send(player, "bank-transaction-failed");
-                return;
-            }
-            bankCompleted(player, g, debit, false);
-        }));
+        submitBank(player, g, (long) amount, -(long) amount);
         return true;
+    }
+
+    private void submitBank(Player player, Guild g, long amount, long delta) {
+        boolean deposit = delta > 0;
+        plugin.payments().submit(player, g.id(), deposit ? "DEPOSIT" : "WITHDRAW", "MONEY", amount,
+                delta, c -> plugin.repo().addBank(c, g.id(), delta), result -> {
+            if (result == PaymentService.Result.SUCCESS) {
+                Guild cached = guild(g.id());
+                if (cached != null) {
+                    long balance = cached.bank();
+                    cached.bank(delta > 0 && balance > Long.MAX_VALUE - delta
+                            ? Long.MAX_VALUE : Math.max(0, balance + delta));
+                    GuildMember member = cached.member(player.getUniqueId());
+                    if (deposit && member != null) { member.addContributed(delta); saveMember(member); }
+                }
+                bankCompleted(player, g, Math.abs(delta), deposit);
+            } else {
+                plugin.messages().send(player, switch (result) {
+                    case DECLINED -> deposit ? "bank-money-insufficient" : "bank-insufficient";
+                    case REVIEW -> "payment-review";
+                    default -> "bank-transaction-failed";
+                });
+            }
+            reloadGuild(g.id());
+            plugin.broadcastGuildChange(g.id());
+        });
     }
 
     private boolean bankAccess(Player player, Guild g, double amount) {

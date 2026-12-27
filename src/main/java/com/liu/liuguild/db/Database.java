@@ -265,12 +265,21 @@ public final class Database {
                     + ")" + engine);
             index(st, t("guild_shop") + "_guild", t("guild_shop"), "`guild_id`");
 
+            st.executeUpdate("CREATE TABLE IF NOT EXISTS `" + t("guild_payments") + "` ("
+                    + "op_id VARCHAR(36) PRIMARY KEY,server_id VARCHAR(128) NOT NULL,player_uuid VARCHAR(36) NOT NULL,"
+                    + "guild_id VARCHAR(36) NOT NULL,action_type VARCHAR(32) NOT NULL,currency VARCHAR(24) NOT NULL,"
+                    + "amount BIGINT NOT NULL,bank_delta BIGINT NOT NULL,phase VARCHAR(24) NOT NULL,"
+                    + "created_at BIGINT NOT NULL,updated_at BIGINT NOT NULL)" + engine);
+            index(st, t("guild_payments") + "_recover", t("guild_payments"), "server_id,phase,updated_at");
+
             // 仓库/商店跨“数据库提交”和“玩家背包变更”的持久化交接记录。
-            // 崩溃恢复时据此判断数据库版本是否已提交，再决定补发或丢弃。
+            // 仓库交接与库存同事务写入，旧记录缺少操作标识时保留核查。
             st.executeUpdate("CREATE TABLE IF NOT EXISTS `" + t("guild_warehouse_pending") + "` ("
                     + "`player_uuid` VARCHAR(36) NOT NULL,"
                     + "`guild_id` VARCHAR(36) NOT NULL,"
                     + "`session_token` VARCHAR(96) NOT NULL,"
+                    + "`op_id` VARCHAR(36),"
+                    + "`phase` VARCHAR(16) NOT NULL DEFAULT 'REVIEW',"
                     + "`expected_version` BIGINT NOT NULL,"
                     + "`before_items` " + (cfg.isSqlite() ? "TEXT" : "MEDIUMTEXT") + ","
                     + "`after_items` " + (cfg.isSqlite() ? "TEXT" : "MEDIUMTEXT") + ","
@@ -558,6 +567,8 @@ public final class Database {
         // 奖励 outbox 的领取状态（防重复发放）与商店上架交接的背包快照。
         columns.add(new String[]{"guild_war_rewards", "attempts", "`attempts` INT NOT NULL DEFAULT 0"});
         columns.add(new String[]{"guild_war_rewards", "claimed_at", "`claimed_at` BIGINT NOT NULL DEFAULT 0"});
+        columns.add(new String[]{"guild_warehouse_pending", "op_id", "`op_id` VARCHAR(36)"});
+        columns.add(new String[]{"guild_warehouse_pending", "phase", "`phase` VARCHAR(16) NOT NULL DEFAULT 'REVIEW'"});
         columns.add(new String[]{"guild_shop_pending", "before_items", "`before_items` " + (cfg.isSqlite() ? "TEXT" : "MEDIUMTEXT")});
         columns.add(new String[]{"guild_shop_pending", "after_items", "`after_items` " + (cfg.isSqlite() ? "TEXT" : "MEDIUMTEXT")});
         try (Connection c = ds.getConnection(); Statement st = c.createStatement()) {

@@ -21,11 +21,15 @@ class WarPetMcMmoGuardTest {
         assertTrue(hook.contains("fr.nocsy.mcpets.events.PetCastSkillEvent"));
         assertTrue(hook.contains("fr.nocsy.mcpets.events.PetOwnerInteractEvent"));
         assertTrue(hook.contains("fr.nocsy.mcpets.events.EntityMountPetEvent"));
-        assertTrue(hook.contains("de.Keyle.MyPet.api.event.MyPetCallEvent"));
-        assertTrue(hook.contains("de.Keyle.MyPet.api.event.MyPetActivatedEvent"));
-        assertTrue(hook.contains("de.Keyle.MyPet.api.event.MyPetPlayerJoinEvent"));
+        assertTrue(hook.contains("de.Keyle.MyPet.api.event.PetCallEvent"));
+        assertTrue(hook.contains("de.Keyle.MyPet.api.event.PetActivatedEvent"));
+        assertTrue(hook.contains("de.Keyle.MyPet.api.event.PetPlayerJoinEvent"));
         assertTrue(hook.contains("getActivePetsForOwner"));
         assertTrue(hook.contains("removePet"));
+        assertTrue(hook.contains("getPetManager"));
+        assertTrue(hook.contains("getPets"));
+        assertTrue(hook.contains("PetOnHitSkillEvent"));
+        assertTrue(!hook.contains("liuguild.admin"));
         assertTrue(hook.contains("enforceWarPlayers"));
         assertTrue(hook.contains("isWarRestricted"));
     }
@@ -34,8 +38,18 @@ class WarPetMcMmoGuardTest {
     void warLifecycleImmediatelyAndPeriodicallyEnforcesPetBlock() throws Exception {
         String war = source("src/main/java/com/liu/liuguild/war/WarManager.java");
         assertTrue(war.contains("plugin.warPets().enforce(player);"));
-        assertTrue(war.contains("plugin.warPets().enforceWarPlayers();"));
+        String main = source("src/main/java/com/liu/liuguild/LiuGuild.java");
+        assertTrue(main.contains("warPets.enforceWarPlayers();"));
+        assertTrue(main.contains("warHookTask.cancel()"));
+        assertTrue(main.contains("mcmmo.close()"));
         assertTrue(war.contains("plugin.warPets().enforce(p);"));
+        assertTrue(main.contains("mcmmo.tick()"));
+        assertTrue(war.contains("plugin.mcmmo().enforce(player)"));
+        String season = source("src/main/java/com/liu/liuguild/war/SeasonService.java");
+        int start = season.indexOf("capturing.add(entry.player())");
+        String beforeSnapshot = season.substring(start, season.indexOf("plugin.kits().snapshot(player)", start));
+        assertTrue(beforeSnapshot.contains("plugin.warPets().enforce(player)"));
+        assertTrue(beforeSnapshot.contains("plugin.mcmmo().enforce(player)"));
     }
 
     @Test
@@ -43,6 +57,11 @@ class WarPetMcMmoGuardTest {
         String hook = source("src/main/java/com/liu/liuguild/hook/McMmoHook.java");
         assertTrue(hook.contains("com.gmail.nossr50.events.skills.McMMOPlayerNotificationEvent"));
         assertTrue(hook.contains("suppressNotification"));
+        assertTrue(hook.contains("SubSkillEvent"));
+        assertTrue(hook.contains("McMMOPlayerPreXpGainEvent"));
+        assertTrue(hook.contains("resetAbilityMode"));
+        assertTrue(hook.contains("getPermissionNodeAddress"));
+        assertTrue(hook.contains("mask.remove()"));
         assertTrue(hook.contains("isWarRestricted"));
     }
 

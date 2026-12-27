@@ -48,6 +48,7 @@ public final class GuildNameTitleModule implements GuildModule, Listener {
     private final LiuGuild plugin;
     /** guildId → 本模块最近一次见到的工会名；只用于判断跨服 GUILD_CHANGED 是否真的改了名。 */
     private final Map<String, String> knownNames = new java.util.concurrent.ConcurrentHashMap<>();
+    private BukkitTask activationTask;
     private BukkitTask recheckTask;
     private boolean registered;
 
@@ -68,12 +69,15 @@ public final class GuildNameTitleModule implements GuildModule, Listener {
 
     @Override
     public void enable(LiuGuild plugin) {
-        apply();
+        // PlayerTitle 的异步初始化可晚于 onEnable，等服务端开始 tick 后再访问其数据库。
+        scheduleActivation(2, 100L);
     }
 
     @Override
     public void reload() {
-        apply();
+        if (activationTask == null || !enabled()) {
+            apply(0);
+        }
     }
 
     @Override
@@ -91,7 +95,17 @@ public final class GuildNameTitleModule implements GuildModule, Listener {
     // 生命周期
     // =====================================================================
 
-    private void apply() {
+    private void scheduleActivation(int retries, long delay) {
+        if (activationTask != null) {
+            activationTask.cancel();
+        }
+        activationTask = Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            activationTask = null;
+            apply(retries);
+        }, delay);
+    }
+
+    private void apply(int retries) {
         if (!enabled()) {
             if (plugin.settings().main.playerTitleGuildTitleEnabled) {
                 plugin.getLogger().warning("hooks.player-title.guild-title.enabled=true，"
@@ -126,12 +140,17 @@ public final class GuildNameTitleModule implements GuildModule, Listener {
             return;
         }
         if (!hook.titleExists(titleId())) {
+            if (retries > 0) {
+                scheduleActivation(retries - 1, 200L);
+                return;
+            }
             plugin.getLogger().warning("hooks.player-title.guild-title.title-id=" + titleId()
-                    + " 在 PlayerTitle 中不存在，工会名称号已跳过。请先用 "
+                    + " 查询未成功，工会名称号已跳过。请先检查 PlayerTitle 初始化和数据库，确认称号不存在后再用 "
                     + "/plt title add not &b%liuguild_name_title% 0 0 false 创建称号并回填 ID。");
             stop();
             return;
         }
+        plugin.getLogger().info("PlayerTitle 工会称号查询成功，ID=" + titleId());
         syncTitleName(hook);
         if (!registered) {
             Bukkit.getPluginManager().registerEvents(this, plugin);
@@ -176,6 +195,10 @@ public final class GuildNameTitleModule implements GuildModule, Listener {
     }
 
     private void stop() {
+        if (activationTask != null) {
+            activationTask.cancel();
+            activationTask = null;
+        }
         if (recheckTask != null) {
             recheckTask.cancel();
             recheckTask = null;

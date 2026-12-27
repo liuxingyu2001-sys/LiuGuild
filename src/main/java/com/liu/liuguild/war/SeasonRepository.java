@@ -111,6 +111,9 @@ public final class SeasonRepository {
             catch (SQLException ex) {
                 // 两个子服同时报名同一玩家：PRIMARY KEY 兜底，回到循环按实际占用重新判定（幂等或拒绝）。
                 if (!GuildRepository.isDuplicateKey(ex)) throw ex;
+                // 返程已释放玩家占用，但历史名单仍保留主键。忽略迟到的同场报名。
+                Entry existing = entry(e.event(), e.player());
+                if (existing != null && "RETURNED".equals(existing.state())) return;
             }
         }
         throw new SQLException("赛季报名并发冲突，请稍后重试: " + e.event() + " / " + e.player());
@@ -121,6 +124,18 @@ public final class SeasonRepository {
             try {
                 try(var p=c.prepareStatement("INSERT INTO " + t("players") + " VALUES (?,?)")) {
                     p.setString(1,e.player().toString()); p.setString(2,e.event()); p.executeUpdate();
+                }
+                // SQLite 已由占用写入取得写锁；MySQL 锁住赛事行，和结束/取消串行化。
+                try (var check = c.prepareStatement("SELECT state,until_ms FROM " + t("events")
+                        + " WHERE id=?" + (db.isSqlite() ? "" : " FOR UPDATE"))) {
+                    check.setString(1, e.event());
+                    try (var row = check.executeQuery()) {
+                        if (!row.next() || !"REGISTERING".equals(row.getString(1))
+                                || row.getLong(2) <= System.currentTimeMillis()) {
+                            c.rollback();
+                            return;
+                        }
+                    }
                 }
                 try(var p=c.prepareStatement("INSERT INTO " + t("entries") + " VALUES (?,?,?,?,?,?,?,?,?,?,?)")) {
                     p.setString(1,e.event()); p.setString(2,e.player().toString()); p.setString(3,e.guild()); p.setString(4,e.source()); p.setString(5,e.world());
@@ -204,10 +219,17 @@ public final class SeasonRepository {
     public record ArenaDestination(double x,double y,double z,float yaw,float pitch) {}
 
     public void entryState(String id, UUID player, String state) throws SQLException {
+        // 跨服回调可能乱序，在同一条 UPDATE 中阻止迟到的入场或离场覆盖返程进度。
+        String guard = switch (state) {
+            case "ADMITTED" -> " AND state='REGISTERED'";
+            case "LEFT" -> " AND state IN ('REGISTERED','ADMITTED')";
+            case "RETURNED" -> "";
+            default -> throw new IllegalArgumentException("未知赛季名单目标状态: " + state);
+        };
         try(var c=db.source().getConnection()) {
             c.setAutoCommit(false);
             try {
-                try(var p=c.prepareStatement("UPDATE " + t("entries") + " SET state=? WHERE event_id=? AND player=?")) {
+                try(var p=c.prepareStatement("UPDATE " + t("entries") + " SET state=? WHERE event_id=? AND player=?" + guard)) {
                     p.setString(1,state); p.setString(2,id); p.setString(3,player.toString()); p.executeUpdate();
                 }
                 if("RETURNED".equals(state)) try(var release=c.prepareStatement("DELETE FROM " + t("players") + " WHERE player=? AND event_id=?")) {

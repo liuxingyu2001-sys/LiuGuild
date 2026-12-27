@@ -1,6 +1,7 @@
 package com.liu.liuguild.warehouse;
 
 import com.liu.liuguild.LiuGuild;
+import com.liu.liuguild.guild.PaymentService;
 import com.liu.liuguild.gui.GuiUtil;
 import com.liu.liuguild.model.Guild;
 import com.liu.liuguild.model.GuildMember;
@@ -59,8 +60,26 @@ public final class WarehouseService implements GuildModule, Listener {
     private final Map<UUID, Open> open = new ConcurrentHashMap<>();
     private final java.util.Set<UUID> loading = ConcurrentHashMap.newKeySet();
 
-    /** 一个已打开的仓库会话。 */
-    private static final class Open {
+    /** 关闭与异步交接完成的先后顺序不定，释放锁只调度一次。 */
+    static class TransferState {
+        boolean busy;
+        boolean closed;
+        boolean releasing;
+
+        boolean closeRequested() {
+            closed = true;
+            if (busy || releasing) return false;
+            releasing = true;
+            return true;
+        }
+
+        boolean complete(boolean failed) {
+            busy = false;
+            return closed || failed;
+        }
+    }
+
+    private static final class Open extends TransferState {
         final String guildId;
         final UUID player;
         final Inventory inv;
@@ -68,8 +87,6 @@ public final class WarehouseService implements GuildModule, Listener {
         final String sessionToken;
         WarehouseContents contents;
         long version;
-        boolean busy;
-        boolean closed;
         boolean input;
         int page;
         int category;
@@ -304,8 +321,10 @@ public final class WarehouseService implements GuildModule, Listener {
         // 已经开着就直接返回。
         // 否则下面 player.closeInventory() 会触发 InventoryCloseEvent，
         // 把刚抢到的锁当成“旧会话”释放掉 —— 变成没锁裸奔。
-        if (open.containsKey(player.getUniqueId())) {
-            return true;
+        Open active = open.get(player.getUniqueId());
+        if (active != null) {
+            if (active.closed) plugin.messages().send(player, "wh-busy");
+            return !active.closed;
         }
         if (lock.isLockedByOther(g.id(), player.getUniqueId())) {
             String who = lock.localHolderName(g.id());
@@ -330,37 +349,29 @@ public final class WarehouseService implements GuildModule, Listener {
     }
 
 
-    /**
-     * 恢复上次崩溃遗留的仓库/背包交接。数据库版本已从 expected 前进一格才应用 after，
-     * 否则说明事务未提交（或已回滚），只清理日志。
-     */
+    /** 登录和主动打开共用 loading，避免两次恢复抢同一笔交接。 */
     private void recoverPending(Player player, Runnable after) {
-        if (player == null || !player.isOnline() || open.containsKey(player.getUniqueId())) {
-            if (after != null) plugin.sync(after);
-            return;
-        }
         UUID uuid = player.getUniqueId();
+        if (after == null && (open.containsKey(uuid) || !loading.add(uuid))) return;
         plugin.async(() -> {
-            WarehouseRepository.Pending pending;
-            long version;
             try {
-                pending = repo.loadPending(uuid);
+                var pending = repo.loadPending(uuid);
                 if (pending == null) {
                     if (after != null) plugin.sync(after);
+                    else loading.remove(uuid);
                     return;
                 }
-                version = repo.loadSnapshot(pending.guildId()).version();
+                if (!"READY".equals(pending.phase()) || !repo.claim(uuid, pending.opId())) {
+                    throw new IllegalStateException("交接结果不确定，需人工核对 " + pending.opId());
+                }
+                plugin.sync(() -> applyPending(player, pending, after));
             } catch (Exception e) {
-                plugin.getLogger().warning("读取仓库交接记录失败: " + e.getMessage());
-                // 不能让 loading 永久占位：否则该玩家之后每次打开仓库都会被静默拒绝。
+                plugin.getLogger().severe("读取仓库交接失败 " + uuid + ": " + e.getMessage());
                 plugin.sync(() -> failOpen(player, "wh-storage-failed"));
-                return;
             }
-            plugin.sync(() -> applyPending(player, pending, version, after));
         });
     }
 
-    /** 恢复/打开失败时清理 loading 并给玩家可见提示（主线程）。 */
     private void failOpen(Player player, String messageKey) {
         UUID uuid = player.getUniqueId();
         loading.remove(uuid);
@@ -369,50 +380,30 @@ public final class WarehouseService implements GuildModule, Listener {
         }
     }
 
-    private void applyPending(Player player, WarehouseRepository.Pending pending, long version, Runnable after) {
-        if (!player.isOnline()) {
-            loading.remove(player.getUniqueId());
-            return;
-        }
+    private void applyPending(Player player, WarehouseRepository.Pending pending, Runnable after) {
         UUID uuid = player.getUniqueId();
         try {
-            ItemStack[] current = cloneItems(player.getInventory().getStorageContents());
             ItemStack[] before = ItemUtil.decode(pending.beforeItems());
-            ItemStack[] afterItems = ItemUtil.decode(pending.afterItems());
-            if (version == pending.expectedVersion() + 1) {
-                if (inventoryMatches(current, afterItems)) {
-                    // 上次已经改过背包，只是没来得及删交接记录。
-                } else if (inventoryMatches(current, before)) {
-                    player.getInventory().setStorageContents(cloneItems(afterItems));
-                } else {
-                    plugin.getLogger().severe("仓库交接恢复失败：玩家 " + player.getName()
-                            + " 背包已变化，保留记录待人工处理。pending=" + pending.sessionToken());
-                    failOpen(player, "wh-storage-failed");
-                    return;
-                }
+            ItemStack[] next = ItemUtil.decode(pending.afterItems());
+            if (!player.isOnline() || before.length == 0 || next.length != before.length
+                    || !java.util.Arrays.equals(player.getInventory().getStorageContents(), before)) {
+                throw new IllegalStateException("玩家离线或背包变化");
             }
-            // version != expected + 1：数据库未提交或已回滚，丢弃交接记录。
-            final String token = pending.sessionToken();
+            player.getInventory().setStorageContents(next);
             plugin.async(() -> {
-                try { repo.deletePending(uuid, token); }
-                catch (Exception e) { plugin.getLogger().warning("清理仓库交接记录失败: " + e.getMessage()); }
-                if (after != null) plugin.sync(after);
+                try {
+                    if (!repo.deletePending(uuid, pending.opId())) throw new IllegalStateException("交接记录变化");
+                    if (after != null) plugin.sync(after);
+                    else loading.remove(uuid);
+                } catch (Exception e) {
+                    plugin.getLogger().severe("仓库交接清理失败 " + pending.opId() + ": " + e);
+                    plugin.sync(() -> failOpen(player, "wh-storage-failed"));
+                }
             });
         } catch (Exception e) {
-            plugin.getLogger().warning("恢复仓库交接失败: " + e.getMessage());
+            plugin.getLogger().severe("仓库交接需人工核对 " + pending.opId() + ": " + e);
             failOpen(player, "wh-storage-failed");
         }
-    }
-
-    private static boolean inventoryMatches(ItemStack[] current, ItemStack[] expected) {
-        if (expected.length == 0) {
-            for (ItemStack item : current) {
-                if (item != null && !item.getType().isAir()) return false;
-            }
-            return true;
-        }
-        if (current.length != expected.length) return false;
-        return java.util.Arrays.equals(current, expected);
     }
 
     @EventHandler
@@ -422,12 +413,13 @@ public final class WarehouseService implements GuildModule, Listener {
     }
 
     private void openNow(Player player, Guild g, long openedLifecycle, UUID uuid) {
+        String playerName = player.getName();
         plugin.async(() -> {
             if (!running || lifecycle != openedLifecycle) {
                 loading.remove(uuid);
                 return;
             }
-            WarehouseLock.Session session = lock.acquire(g.id(), uuid, player.getName());
+            WarehouseLock.Session session = lock.acquire(g.id(), uuid, playerName);
             if (session == null) {
                 loading.remove(uuid);
                 plugin.sync(() -> plugin.messages().send(player, "wh-busy"));
@@ -464,22 +456,28 @@ public final class WarehouseService implements GuildModule, Listener {
                         // 合并旧槽位但保留全部物品，即使配置缩容也不丢失。
                         contents.deposit(stack, (int) amount, Integer.MAX_VALUE, false);
                     }
-                } catch (Exception e) {
+                } catch (Exception | LinkageError e) {
                     plugin.getLogger().warning("仓库解码失败，保留原数据并拒绝打开: " + e.getMessage());
                     plugin.messages().send(player, "wh-storage-failed");
                     plugin.async(() -> lock.release(g.id(), uuid, session.token()));
                     return;
                 }
-                WarehouseHolder holder = new WarehouseHolder(g.id());
-                Inventory inv = Bukkit.createInventory(holder, 54,
-                        Text.mm(plugin.messages().raw("wh-title").replace("{guild}", g.name())));
-                holder.inv = inv;
-                Open o = new Open(g.id(), uuid, inv, holder, contents, loaded.version(), session.token());
-                open.put(uuid, o);
-                render(player, o);
-                // 真实仓库库存需要玩家自由存取物品，必须关闭 Sparrow 菜单会话后再打开。
-                plugin.gui().closeMenu(player);
-                player.openInventory(inv);
+                try {
+                    WarehouseHolder holder = new WarehouseHolder(g.id());
+                    Inventory inv = Bukkit.createInventory(holder, 54,
+                            Text.mm(plugin.messages().raw("wh-title").replace("{guild}", g.name())));
+                    holder.inv = inv;
+                    Open o = new Open(g.id(), uuid, inv, holder, contents, loaded.version(), session.token());
+                    render(player, o);
+                    plugin.gui().closeMenu(player);
+                    open.put(uuid, o);
+                    if (player.openInventory(inv) == null) finish(o);
+                } catch (RuntimeException | LinkageError e) {
+                    Open o = open.get(uuid);
+                    if (o != null && o.sessionToken.equals(session.token())) finish(o);
+                    else plugin.async(() -> lock.release(g.id(), uuid, session.token()));
+                    plugin.getLogger().warning("打开仓库失败: " + e);
+                }
             });
         });
     }
@@ -670,15 +668,6 @@ public final class WarehouseService implements GuildModule, Listener {
     }
 
     private final java.util.Set<UUID> purchasing = ConcurrentHashMap.newKeySet();
-    private boolean externalPrice(Player player, com.liu.liuguild.config.WarehouseSettings.Price price, boolean refund) {
-        if (price.amount() == 0) return true;
-        return switch (price.currency()) {
-            case MONEY -> plugin.economy().available() && (refund
-                    ? plugin.economy().deposit(player, price.amount()) : plugin.economy().withdraw(player, price.amount()));
-            case PLAYER_POINTS -> new com.liu.liuguild.hook.PlayerPointsHook().change(player.getUniqueId(), price.amount(), refund);
-            default -> true;
-        };
-    }
 
     private void purchase(Player player, Guild g, boolean upgrade, int days,
                           com.liu.liuguild.config.WarehouseSettings.Price price) {
@@ -697,33 +686,49 @@ public final class WarehouseService implements GuildModule, Listener {
             plugin.messages().send(player, "wh-purchase-busy");
             return;
         }
-        if (!externalPrice(player, price, false)) {
-            purchasing.remove(player.getUniqueId());
-            player.sendMessage(Text.mm("<red>购买失败：" + price.currency().display + "不足或经济接口不可用。")); return;
-        }
         int expected = g.effectiveWarehouseLevel(System.currentTimeMillis());
         long expiry = g.warehouseExpiresAt();
         boolean admin = player.hasPermission("liuguild.admin");
+        UUID actor = player.getUniqueId();
+        boolean external = switch (price.currency()) {
+            case MONEY, PLAYER_POINTS -> price.amount() > 0;
+            default -> false;
+        };
+        if (external) {
+            plugin.payments().submit(player, g.id(), upgrade ? "UPGRADE" : "RENT", price.currency().name(),
+                    price.amount(), 0, sql -> repo.purchase(sql, g.id(), actor, admin, c, upgrade, days,
+                            expected, expiry, price), result -> plugin.async(() ->
+                            purchaseResult(player, actor, g.id(), price, result)));
+            return;
+        }
         plugin.async(() -> {
             boolean result;
-            try { result = repo.purchase(g.id(), player.getUniqueId(), admin, c, upgrade, days, expected, expiry, price); }
+            try { result = repo.purchase(g.id(), actor, admin, c, upgrade, days, expected, expiry, price); }
             catch (Exception e) { result = false; plugin.getLogger().warning("空间购买失败: " + e.getMessage()); }
-            final boolean ok = result;
-            Guild fresh = loadFresh(g.id());
-            plugin.sync(() -> {
-                purchasing.remove(player.getUniqueId());
-                if (!ok && !externalPrice(player, price, true))
-                    plugin.getLogger().severe("空间退款失败，需人工补偿: " + player.getUniqueId() + " " + price);
-                applyWarehouseState(g.id(), fresh);
-                if (ok) plugin.broadcastGuildChange(g.id());
-                player.sendMessage(Text.mm(ok ? "<green>空间购买成功，花费 " + price.amount() + " " + price.currency().display
-                        : "<red>购买失败：余额不足、权限/等级变化或超过租期上限；已尝试退还外部扣款。"));
-                if (player.isOnline() && plugin.guilds().guild(g.id()) != null) openMenu(player, plugin.guilds().guild(g.id()));
-            });
+            purchaseResult(player, actor, g.id(), price, result ? PaymentService.Result.SUCCESS : PaymentService.Result.DECLINED);
         });
     }
 
-        /** 异步读取工会行；失败返回 null。 */
+    private void purchaseResult(Player player, UUID actor, String guildId,
+                                com.liu.liuguild.config.WarehouseSettings.Price price, PaymentService.Result result) {
+        Guild fresh = loadFresh(guildId);
+        plugin.sync(() -> {
+            purchasing.remove(actor);
+            applyWarehouseState(guildId, fresh);
+            if (result == PaymentService.Result.SUCCESS) plugin.broadcastGuildChange(guildId);
+            if (!player.isOnline()) return;
+            if (result == PaymentService.Result.REVIEW) plugin.messages().send(player, "payment-review");
+            else player.sendMessage(Text.mm(switch (result) {
+                case SUCCESS -> "<green>空间购买成功，花费 " + price.amount() + " " + price.currency().display;
+                case REVERSED -> "<yellow>购买未完成，已退还外部扣款。";
+                default -> "<red>购买失败，请检查余额、权限、租期上限和经济接口。";
+            }));
+            Guild cached = plugin.guilds().guild(guildId);
+            if (cached != null && canManage(cached, player)) openMenu(player, cached);
+        });
+    }
+
+    /** 异步读取工会行；失败返回 null。 */
     private Guild loadFresh(String guildId) {
         try {
             return plugin.repo().loadGuild(guildId);
@@ -860,92 +865,84 @@ public final class WarehouseService implements GuildModule, Listener {
     /** 保存候选内容，再在主线程校验背包快照。背包变动或掉线时回滚仓库，不发货。 */
     private void commit(Player p, Open o, WarehouseContents next, ItemStack[] before, ItemStack[] after,
                         String auditAction, int movedAmount) {
-        // 主线程只持有快照；整仓/背包的 NBT 序列化（可能上万次 serializeAsBytes）全部放到异步，
-        // 避免一次仓库存取卡主线程。busy 期间不会再有为该会话生成新内容。
-        final WarehouseContents previousContents = o.contents;
+        WarehouseContents previous = o.contents;
+        long version = o.version;
+        String opId = UUID.randomUUID().toString();
         o.busy = true;
         plugin.async(() -> {
-            Map<Integer, WarehouseRepository.Stored> encoded = new LinkedHashMap<>();
-            int index = 0;
-            for (var e : next.entries()) {
-                String data = ItemCodec.encode(e.sample());
-                if (data == null) {
-                    plugin.sync(() -> {
-                        o.busy = false;
-                        plugin.messages().send(p, "wh-storage-failed");
-                    });
-                    return;
-                }
-                encoded.put(index++, new WarehouseRepository.Stored(data, e.amount()));
-            }
-            Map<Integer, WarehouseRepository.Stored> previous = new LinkedHashMap<>();
-            index = 0;
-            for (var e : previousContents.entries()) {
-                previous.put(index++, new WarehouseRepository.Stored(ItemCodec.encode(e.sample()), e.amount()));
-            }
-            // 先记录“从 before 到 after”的交接，再提交仓库。崩溃后按数据库版本决定是否补做背包变更。
-            final String beforeData = ItemUtil.encode(before);
-            final String afterData = ItemUtil.encode(after);
-            if (beforeData == null || afterData == null || beforeData.isBlank() || afterData.isBlank()) {
-                plugin.sync(() -> {
-                    o.busy = false;
-                    plugin.messages().send(p, "wh-storage-failed");
-                });
-                return;
-            }
-            boolean saved;
             try {
-                repo.savePending(o.player, o.guildId, o.sessionToken, o.version, beforeData, afterData);
-                saved = repo.save(o.guildId, o.version, encoded);
-            } catch (Exception e) {
-                saved = false;
-                plugin.getLogger().warning("仓库存取提交失败: " + e.getMessage());
-            }
-            final boolean success = saved;
-            plugin.sync(() -> {
-                Guild memberGuild = plugin.guilds().guildOf(p.getUniqueId());
-                boolean unchanged = p.isOnline() && !o.closed && memberGuild != null
-                        && memberGuild.id().equals(o.guildId) && canAccess(memberGuild)
-                        && lock.isHeldLocallyBy(o.guildId, o.player)
-                        && java.util.Arrays.equals(before, p.getInventory().getStorageContents());
-                if (success && unchanged) {
-                    p.getInventory().setStorageContents(after);
-                    o.contents = next;
-                    o.version++;
-                    o.busy = false;
-                    deletePendingAsync(o.player, o.sessionToken);
-                    render(p, o);
-                    if (auditAction != null && plugin.audit() != null) {
-                        plugin.audit().record(o.guildId, p.getUniqueId(), p.getName(), auditAction,
-                                null, movedAmount, null);
+                var encoded = encodeContents(next);
+                var rollback = encodeContents(previous);
+                String from = ItemUtil.encode(before);
+                String to = ItemUtil.encode(after);
+                if (from == null || to == null || from.isBlank() || to.isBlank())
+                    throw new IllegalStateException("背包序列化失败");
+                var transfer = new WarehouseRepository.Transfer(o.player, o.sessionToken, opId, from, to);
+                if (!repo.save(o.guildId, version, encoded, transfer, false) || !repo.claim(o.player, opId))
+                    throw new IllegalStateException("仓库版本或交接状态冲突");
+                plugin.sync(() -> {
+                    try {
+                        Guild g = plugin.guilds().guildOf(o.player);
+                        if (!running || !p.isOnline() || !p.hasPermission("liuguild.warehouse")
+                                || o.closed || open.get(o.player) != o || g == null
+                                || !g.id().equals(o.guildId) || !canAccess(g)
+                                || !lock.isHeldLocallyBy(o.guildId, o.player)
+                                || !java.util.Arrays.equals(before, p.getInventory().getStorageContents())) {
+                            completeTransfer(p, o, transfer, version, rollback);
+                            return;
+                        }
+                        p.getInventory().setStorageContents(after);
+                        o.contents = next;
+                        o.version = version + 1;
+                    } catch (RuntimeException | LinkageError e) {
+                        transferFailed(p, o, opId, e);
+                        return;
                     }
-                } else if (success) {
-                    plugin.async(() -> {
-                        boolean rolledBack = false;
-                        try {
-                            rolledBack = repo.save(o.guildId, o.version + 1, previous);
-                            if (!rolledBack)
-                                plugin.getLogger().severe("仓库回滚版本冲突，需人工核查: " + o.guildId);
-                        } catch (Exception e) { plugin.getLogger().severe("仓库回滚失败，需人工核查: " + o.guildId + " " + e); }
-                        // 回滚成功时数据库已前进两格；保留交接记录会在恢复时被安全丢弃。
-                        if (rolledBack) deletePendingAsync(o.player, o.sessionToken);
-                        plugin.sync(() -> { o.busy = false; kick(o.player); });
-                    });
-                } else {
-                    deletePendingAsync(o.player, o.sessionToken);
-                    o.busy = false;
-                    plugin.messages().send(p, "wh-storage-failed");
-                    kick(o.player);
-                }
-            });
+                    completeTransfer(p, o, transfer, version, null);
+                    render(p, o);
+                    if (auditAction != null && plugin.audit() != null)
+                        plugin.audit().record(o.guildId, o.player, p.getName(), auditAction, null, movedAmount, null);
+                });
+            } catch (Exception | LinkageError e) {
+                plugin.sync(() -> transferFailed(p, o, opId, e));
+            }
         });
     }
 
-    private void deletePendingAsync(UUID player, String token) {
+    private static Map<Integer, WarehouseRepository.Stored> encodeContents(WarehouseContents contents) {
+        Map<Integer, WarehouseRepository.Stored> encoded = new LinkedHashMap<>();
+        for (var e : contents.entries()) {
+            String data = ItemCodec.encode(e.sample());
+            if (data == null || data.isBlank()) throw new IllegalStateException("仓库序列化失败");
+            encoded.put(encoded.size(), new WarehouseRepository.Stored(data, e.amount()));
+        }
+        return encoded;
+    }
+
+    private void completeTransfer(Player p, Open o, WarehouseRepository.Transfer transfer, long version,
+                                  Map<Integer, WarehouseRepository.Stored> rollback) {
         plugin.async(() -> {
-            try { repo.deletePending(player, token); }
-            catch (Exception e) { plugin.getLogger().warning("清理仓库交接记录失败: " + e.getMessage()); }
+            try {
+                boolean done = rollback == null ? repo.deletePending(o.player, transfer.opId())
+                        : repo.save(o.guildId, version + 1, rollback, transfer, true);
+                if (!done) throw new IllegalStateException("交接清理或回滚冲突");
+                plugin.sync(() -> endTransfer(o, rollback != null));
+            } catch (Exception e) {
+                plugin.sync(() -> transferFailed(p, o, transfer.opId(), e));
+            }
         });
+    }
+
+    private void transferFailed(Player p, Open o, String opId, Throwable error) {
+        plugin.getLogger().severe("仓库交接失败，请核对 " + opId + ": " + error);
+        endTransfer(o, true);
+        if (p.isOnline()) plugin.messages().send(p, "wh-storage-failed");
+    }
+
+    private void endTransfer(Open o, boolean failed) {
+        if (!o.complete(failed) || open.get(o.player) != o) return;
+        if (o.closed) finish(o);
+        else kick(o.player);
     }
 
     private static ItemStack[] cloneItems(ItemStack[] items) {
@@ -1080,10 +1077,12 @@ public final class WarehouseService implements GuildModule, Listener {
     }
 
     private void finish(Open o) {
-        o.closed = true;
-        if (o.busy) return;
-        open.remove(o.player, o);
-        plugin.async(() -> lock.release(o.guildId, o.player, o.sessionToken));
+        if (!o.closeRequested()) return;
+        // 本地锁仍存在时禁止同一玩家复用旧 token。
+        plugin.async(() -> {
+            try { lock.release(o.guildId, o.player, o.sessionToken); }
+            finally { open.remove(o.player, o); }
+        });
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

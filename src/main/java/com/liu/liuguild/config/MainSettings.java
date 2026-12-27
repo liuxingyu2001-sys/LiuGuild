@@ -27,7 +27,7 @@ public final class MainSettings {
     public boolean transferEnabled = true;
     public int heartbeatSeconds = 5;
     // ---- 可选插件钩子 ----
-    /** 工会战期间完全屏蔽 mcMMO：技能/能力与全部提示。 */
+    /** 工会战期间拦截 mcMMO 技能、经验与提示，临时关闭子技能权限。 */
     public boolean mcmmoBlockInWar = true;
 
     // ---- 宠物（工会战屏蔽） ----

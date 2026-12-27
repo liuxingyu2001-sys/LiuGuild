@@ -338,9 +338,8 @@ arenas:
   被原版退回背包，形成复制。入场/还原前会先关闭临时界面并清空合成栏与光标。
 - **屏蔽宠物**：mcPets/LiuPets 与 MyPet 在战中不能召唤、骑乘或触发技能，已有宠物入场即移除；
   战斗 tick 每秒兜底清理，配置见 `hooks.pets.block-in-war`。
-- **完全屏蔽 mcMMO**：由 `hooks.mcmmo.block-in-war` 一个开关控制，战中取消技能激活与全部
-  `McMMOPlayerNotificationEvent`，不显示技能、升级、冷却或动作栏提示。
-- 拥有 `liuguild.admin` 权限者完全豁免以上限制，便于管理员运维。
+- **mcMMO** 由 `hooks.mcmmo.block-in-war` 控制。入场结束已有能力，战中取消主动技能、子技能、经验与提示事件，并临时关闭子技能权限。详见 [hooks.md](hooks.md)。
+- 参赛和旁观时，宠物与 mcMMO 限制同样适用于 `liuguild.admin`。
 
 ## 数据还原与装备托管
 

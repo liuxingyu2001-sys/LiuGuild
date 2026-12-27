@@ -136,4 +136,29 @@ class WarehouseLockTest {
         String t2 = lock.acquire("g2", ALICE, "Alice").token;
         assertTrue(!t1.equals(t2), "不同工会的令牌必须不同（否则释放会互相误删）");
     }
+
+    @Test void closingDuringTransferReleasesExactlyOnceEvenOnEncodingFailure() {
+        for (boolean failed : new boolean[]{false, true}) {
+            var state = new WarehouseService.TransferState();
+            WarehouseLock lock = WarehouseLock.localOnly();
+            var session = lock.acquire(GUILD, ALICE, "A");
+            state.busy = true;
+            assertFalse(state.closeRequested());
+            assertNull(lock.acquire(GUILD, BOB, "B"));
+            assertTrue(state.complete(failed));
+            assertTrue(state.closeRequested());
+            lock.release(GUILD, ALICE, session.token());
+            assertFalse(state.closeRequested());
+            assertNotNull(lock.acquire(GUILD, BOB, "B"));
+        }
+    }
+
+    @Test void failureAlsoClosesAnOpenSession() {
+        var state = new WarehouseService.TransferState();
+        state.busy = true;
+        assertFalse(state.complete(false));
+        state.busy = true;
+        assertTrue(state.complete(true));
+        assertTrue(state.closeRequested());
+    }
 }

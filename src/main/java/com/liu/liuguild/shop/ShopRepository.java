@@ -334,6 +334,16 @@ public final class ShopRepository {
         return out;
     }
 
+    /** 登录读取的 PREPARED 可能已在另一线程完成扣款，禁止删除已推进的发货记录。 */
+    boolean discardPrepared(String opId) throws SQLException {
+        try (var c = db.source().getConnection();
+             var ps = c.prepareStatement("DELETE FROM `" + db.t("guild_shop_pending")
+                     + "` WHERE op_id=? AND state='PREPARED'")) {
+            ps.setString(1, opId);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
     public void deletePending(String opId) throws SQLException {
         try (Connection c = db.source().getConnection();
              PreparedStatement ps = c.prepareStatement("DELETE FROM `" + db.t("guild_shop_pending") + "` WHERE `op_id`=?")) {
@@ -355,6 +365,25 @@ public final class ShopRepository {
         }
     }
 
+    boolean releaseUndelivered(String opId) throws SQLException {
+        try (var c = db.source().getConnection();
+             var ps = c.prepareStatement("UPDATE `" + db.t("guild_shop_pending")
+                     + "` SET state='READY' WHERE op_id=? AND state='DELIVERING'")) {
+            ps.setString(1, opId);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    /** 上架失败退物与 listing 提交竞争同一条记录，任一先完成则另一方必须停止。 */
+    boolean claimListingRefund(String opId) throws SQLException {
+        try (var c = db.source().getConnection();
+             var ps = c.prepareStatement("UPDATE `" + db.t("guild_shop_pending")
+                     + "` SET state='DELIVERING' WHERE op_id=? AND `action`='ADD' AND state IN ('TO_REMOVE','REMOVED')")) {
+            ps.setString(1, opId);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
     /** 独立事务推进 pending 状态（上架从背包扣除后调用）。 */
     public boolean markPendingState(String opId, String state) throws SQLException {
         try (Connection c = db.source().getConnection()) {
@@ -363,7 +392,14 @@ public final class ShopRepository {
     }
 
     private boolean markPending(Connection c, String opId, String state) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement("UPDATE `" + db.t("guild_shop_pending") + "` SET `state`=? WHERE `op_id`=? AND `state`<>'DONE'")) {
+        String expected = switch (state) {
+            case "DONE" -> "`action`='ADD' AND state IN ('TO_REMOVE','REMOVED')";
+            case "READY" -> "`action`='BUY' AND state='PREPARED'";
+            case "REMOVED" -> "`action`='ADD' AND state='TO_REMOVE'";
+            default -> throw new SQLException("无效商店交接状态 " + state);
+        };
+        try (PreparedStatement ps = c.prepareStatement("UPDATE `" + db.t("guild_shop_pending")
+                + "` SET state=? WHERE op_id=? AND " + expected)) {
             ps.setString(1, state);
             ps.setString(2, opId);
             return ps.executeUpdate() == 1;

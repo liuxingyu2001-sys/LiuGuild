@@ -123,7 +123,7 @@ heartbeat-seconds: 5
 ```yaml
 hooks:
   mcmmo:
-    block-in-war: true               # 工会战期间完全屏蔽 mcMMO 技能与全部提示
+    block-in-war: true               # 工会战期间拦截 mcMMO 技能、经验和提示，临时关闭子技能权限
   pets:
     block-in-war: true               # 工会战期间屏蔽 mcPets/LiuPets 与 MyPet
   liupass:

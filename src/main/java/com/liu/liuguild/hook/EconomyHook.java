@@ -102,6 +102,15 @@ public final class EconomyHook {
         }
     }
 
+    /** 流水交易不能把调用异常误当作明确拒绝。 */
+    public boolean transferChecked(OfflinePlayer player, long amount, boolean credit)
+            throws ReflectiveOperationException {
+        if (economy == null || player == null) return false;
+        Object response = (credit ? depositMethod : withdrawMethod).invoke(economy, player, (double) amount);
+        if (response == null) throw new IllegalStateException("Vault 未返回交易结果");
+        return (boolean) transactionSuccessMethod.invoke(response);
+    }
+
     private boolean transactionSuccess(Object response) {
         if (response == null) {
             return false;

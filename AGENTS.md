@@ -9,8 +9,8 @@
   `api-version: '1.21'`、`folia-supported: false`，不支持 Folia。
 - 主类：`src/main/java/com/liu/liuguild/LiuGuild.java`，负责生命周期、模块装配、软依赖钩子、命令与调度。
 - 硬依赖 **LiuLib 1.0.5+**（物品规格解析 / `ItemCodec`）：`pom.xml` 中 `provided` 编译，运行时由服务端
-  安装的 LiuLib 提供，`plugin.yml` 的 `depend` 已声明。其余第三方插件均为软依赖（`softdepend` +
-  反射访问），缺失时对应功能降级，不能因新增直接类引用导致插件加载失败。
+  安装的 LiuLib 提供，`plugin.yml` 的 `depend` 已声明。其余插件按软依赖处理，优先通过反射访问。
+  需要直接引用第三方 API 时，将引用隔离在确认依赖可用后才加载的实现类中，缺失时仅降级对应功能。
 - 数据库 / Redis 驱动与连接池（HikariCP、mysql-connector-j、sqlite-jdbc、jedis、commons-pool2）以
   `provided` 编译，运行时由 `plugin.yml` 的 `libraries` 交给 Paper 下载；两份清单的坐标与版本必须同步。
 - VaultAPI 1.7 只发布在 jitpack，`pom.xml` 已声明 `jitpack.io` 仓库；不要删除，否则依赖解析失败。
@@ -22,7 +22,7 @@
   - `war/`：匹配、赛季、竞技场、套装与结算；`crossserver/`：Redis 消息、心跳与跨服传送。
   - `module/`：`GuildModule` + `ModuleRegistry` 生命周期；`listener/`：事件监听与跨服同步。
   - `hook/`：可选插件集成（liudungeon / LiuChat / liupass / CraftEngine / PAPI / LuckPerms / Vault /
-    PacketEvents / webhook / QQ 机器人等）。
+    PacketEvents / PlayerTitle / webhook / QQ 机器人等）。
   - `command/`、`gui/`：命令与菜单（Sparrow UI 与 Bukkit 菜单）；`api/`：`GuildAPI` 门面与 Bukkit 事件。
   - `application/`（入会申请 / 招募板）、`audit/`（审计日志）、`mail/`（离线工会邮件）、
     `activity/`（活跃奖励）、`buff/`（限时增益）、`shop/`（工会商店）、`title/`（固定头衔）、
@@ -42,6 +42,7 @@
 ```bash
 mvn test
 mvn -Dtest=ConfigMergeTest test   # 示例：定向测试
+mvn "-Dtest=SeasonRepositoryTest,SeasonServiceGuardTest,WarReturnWorldGuardTest,FairHealthMathTest" test
 mvn clean package
 ```
 
@@ -85,6 +86,27 @@ mvn clean package
 - 命令、权限和软依赖变更同步 `plugin.yml` 与 `docs/commands.md` / `docs/hooks.md`；
   API、事件及 PAPI 变量变更检查 `docs/api.md` / `docs/placeholders.md`。
 - 配置和菜单变更优先运行 `config/`、`command/`、`gui/` 中相关回归测试；数据库、工会战和跨服变更补充对应测试。
+
+## 重点回归场景
+
+- **工会名与称号**：创建和改名查重时，内存与 `GuildRepository` 都按 `Text.clean` 去色后比较，展示时保留颜色。
+  PlayerTitle 展示需覆盖已装备固定头衔、未装备时回退到工会职位两种情况。见 `docs/hooks.md` 和 `docs/titles.md`。
+- **称号初始化**：`hook/GuildNameTitleModule` 启动后延迟 100 tick 检查。依赖可用但称号 ID 查询未成功时，
+  每 200 tick 重试一次，最多两次。验证等待期间重载会读取最新配置、禁用会取消任务。查询失败时先排查
+  PlayerTitle 初始化和数据库，避免重复创建称号。
+- **赛季报名**：联查 `war/SeasonService` 与 `war/SeasonRepository`。同场重复扫描保留首次出发地。
+  其他进行中的赛事占用玩家时拒绝报名。旧赛事已结束但尚未返程时，仅在本场报名窗口内重试。
+  用 `SeasonRepositoryTest` 覆盖旧场释放后补报名、孤儿占用释放和同场返程后迟到的报名。
+- **返程回调**：名单状态只能向前推进。`LEFT` 在比赛进行中即可返程，迟到的入场回调不能将其改回
+  `ADMITTED`，统一集合点也不能覆盖其出发地。`RETURNED` 是终态，迟到的离场或报名不能再次触发返程或占用玩家。
+  释放占用时同时匹配赛事和玩家，防止旧场回调释放新场占用。见 `docs/season-melee.md`。
+- **返程世界**：普通战和赛季混战都要检查临时世界失效的情况，禁止把副本坐标直接套到主世界。
+  玩家离场后再销毁临时竞技场，延迟清理时检查场地是否已被新场次复用。见 `WarReturnWorldGuardTest`
+  和 `docs/赛后返程世界失效-事故分析与修复.md`。
+- 公平血量同时检查普通工会战（`WarManager`）和赛季混战（`SeasonService`）。通过 `FairHealthService`
+  处理称号等额外生命加成，验证入场、战中校正及离场清理，尤其关注胜方连续参赛。
+- 部分 `*GuardTest` 直接读取源码并断言调用顺序或代码片段。重构后核对断言保护的行为，
+  同步更新相关测试。此类检查无法验证实际传送、属性变化或跨服时序。
 
 ## 环境边界
 

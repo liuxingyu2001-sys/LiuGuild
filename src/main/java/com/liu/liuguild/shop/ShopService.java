@@ -271,19 +271,22 @@ public final class ShopService implements GuildModule, Listener {
                         });
                     } catch (Exception e) {
                         plugin.getLogger().warning("上架工会商品失败: " + e.getMessage());
+                        // COMMIT 的应答也可能丢失。只有仍为未成交的上架记录才能退物。
+                        boolean claimed;
+                        try { claimed = repo.claimListingRefund(opId); }
+                        catch (Exception error) { claimed = false; }
+                        final boolean refund = claimed;
                         plugin.sync(() -> {
-                            if (!player.isOnline()) {
-                                // 离线：保留 TO_REMOVE，登录后按快照退物。
-                                return;
-                            }
-                            ItemStack[] current = player.getInventory().getStorageContents();
-                            if (java.util.Arrays.equals(current, after)) {
-                                player.getInventory().setStorageContents(cloneItems(before));
+                            if (refund && player.isOnline()) {
+                                if (java.util.Arrays.equals(player.getInventory().getStorageContents(), after))
+                                    player.getInventory().setStorageContents(cloneItems(before));
+                                else give(player, base, take);
+                                deletePending(opId);
+                                plugin.messages().send(player, "shop-listing-failed");
                             } else {
-                                give(player, base, take);
+                                if (refund) releaseUndelivered(opId);
+                                if (player.isOnline()) plugin.messages().send(player, "shop-delivery-review");
                             }
-                            deletePending(opId);
-                            plugin.messages().send(player, "shop-listing-failed");
                             if (onFailure != null) onFailure.run();
                         });
                     }
@@ -534,7 +537,7 @@ public final class ShopService implements GuildModule, Listener {
         final UUID buyer = player.getUniqueId();
         final String opId = UUID.randomUUID().toString();
         final String itemData = ItemCodec.encode(preview);
-        // 发货前背包快照：崩溃恢复时只有背包仍等于它才允许补发，避免“已发货但没删记录”重复发。
+        // 保留发货前快照供核账，不能单凭背包相同判定未发货。
         final String beforeData = com.liu.liuguild.util.ItemUtil.encode(
                 cloneItems(player.getInventory().getStorageContents()));
         if (itemData == null || beforeData == null || beforeData.isBlank()) {
@@ -648,42 +651,42 @@ public final class ShopService implements GuildModule, Listener {
                 try {
                     for (ShopRepository.Pending pending : list) {
                         if (!player.isOnline()) return;
-                        if ("DONE".equals(pending.state()) || "PREPARED".equals(pending.state())) {
+                        if ("PREPARED".equals(pending.state())) {
+                            plugin.async(() -> {
+                                try { repo.discardPrepared(pending.opId()); }
+                                catch (Exception e) { plugin.getLogger().warning("清理未成交记录失败: " + e); }
+                            });
+                            continue;
+                        }
+                        if ("DONE".equals(pending.state())) {
                             deletePending(pending.opId());
                             continue;
                         }
                         ItemStack item = ItemCodec.decode(pending.itemData());
                         if ("ADD".equals(pending.action())
                                 && ("TO_REMOVE".equals(pending.state()) || "REMOVED".equals(pending.state()))) {
-                            if (item == null || item.getType().isAir()) {
-                                deletePending(pending.opId());
-                            } else if (hasSnapshots(pending)) {
-                                // 精确比对：before = 还没扣；after = 已扣但 listing 未提交，退回物品。
-                                ItemStack[] current = player.getInventory().getStorageContents();
-                                ItemStack[] before = com.liu.liuguild.util.ItemUtil.decode(pending.beforeItems());
-                                ItemStack[] after = com.liu.liuguild.util.ItemUtil.decode(pending.afterItems());
-                                if (java.util.Arrays.equals(current, before)) {
-                                    deletePending(pending.opId());
-                                } else if (java.util.Arrays.equals(current, after)) {
-                                    give(player, item, pending.amount());
-                                    deletePending(pending.opId());
-                                } else {
-                                    plugin.getLogger().severe("商店上架交接恢复失败：玩家 " + player.getName()
-                                            + " 背包已变化，保留记录待人工处理。pending=" + pending.opId());
-                                }
-                            } else if ("REMOVED".equals(pending.state())) {
-                                // 旧版记录（无快照）：状态已持久化“已扣除”，必须退回。
-                                give(player, item, pending.amount());
-                                deletePending(pending.opId());
-                            } else {
-                                // 旧版记录（无快照）兜底：无法精确判断时按件数近似。
-                                if (countInInventory(player.getInventory(), item) >= pending.amount()) {
-                                    deletePending(pending.opId());
-                                } else {
-                                    give(player, item, pending.amount());
-                                    deletePending(pending.opId());
-                                }
+                            ItemStack[] current = player.getInventory().getStorageContents();
+                            ItemStack[] before = com.liu.liuguild.util.ItemUtil.decode(pending.beforeItems());
+                            ItemStack[] after = com.liu.liuguild.util.ItemUtil.decode(pending.afterItems());
+                            if (item == null || item.getType().isAir() || !hasSnapshots(pending)
+                                    || (!java.util.Arrays.equals(current, before) && !java.util.Arrays.equals(current, after))) {
+                                plugin.getLogger().severe("上架交接需核对: " + pending.opId());
+                                plugin.messages().send(player, "shop-delivery-review");
+                                continue;
                             }
+                            boolean removed = java.util.Arrays.equals(current, after);
+                            plugin.async(() -> {
+                                try {
+                                    if (!repo.claimListingRefund(pending.opId())) return;
+                                    if (!removed) {
+                                        repo.deletePending(pending.opId());
+                                        return;
+                                    }
+                                    plugin.sync(() -> deliverNow(player, pending));
+                                } catch (Exception e) {
+                                    plugin.getLogger().severe("上架交接需核对: " + pending.opId() + " " + e);
+                                }
+                            });
                             continue;
                         }
                         if ("READY".equals(pending.state())) {
@@ -716,6 +719,7 @@ public final class ShopService implements GuildModule, Listener {
                                 }
                                 plugin.sync(() -> {
                                     if (!player.isOnline()) {
+                                        releaseUndelivered(pending.opId());
                                         return;
                                     }
                                     give(player, item, pending.amount());
@@ -723,17 +727,7 @@ public final class ShopService implements GuildModule, Listener {
                                 });
                             });
                         } else if ("DELIVERING".equals(pending.state())) {
-                            // 已领取：若背包仍与发货前快照一致，说明上次在“发货”前崩溃，可安全补发；
-                            // 若已变化，无法证明没发过，绝不能重复发，保留记录人工核对。
-                            String currentSnapshot = com.liu.liuguild.util.ItemUtil.encode(
-                                    cloneItems(player.getInventory().getStorageContents()));
-                            if (item != null && !item.getType().isAir()
-                                    && pending.beforeItems() != null && !pending.beforeItems().isBlank()
-                                    && pending.beforeItems().equals(currentSnapshot)) {
-                                give(player, item, pending.amount());
-                                deletePending(pending.opId());
-                                continue;
-                            }
+                            // 快照相同也可能是玩家已转移商品。领取后结果未知时只允许人工核账。
                             plugin.getLogger().severe("商店发货记录卡在 DELIVERING，需人工核对: " + pending.opId());
                             plugin.messages().send(player, "shop-delivery-review");
                         } else {
@@ -754,7 +748,10 @@ public final class ShopService implements GuildModule, Listener {
 
     /** 在线时立即发货；离线则保留 READY 记录，登录后恢复。 */
     private ShopRepository.Pending deliverNow(Player player, ShopRepository.Pending pending) {
-        if (player == null || !player.isOnline()) return pending;
+        if (player == null || !player.isOnline()) {
+            releaseUndelivered(pending.opId());
+            return pending;
+        }
         ItemStack item = ItemCodec.decode(pending.itemData());
         if (item == null || item.getType().isAir()) {
             plugin.getLogger().severe("商店发货物品损坏，保留待人工处理: " + pending.opId());
@@ -763,6 +760,14 @@ public final class ShopService implements GuildModule, Listener {
         give(player, item, pending.amount());
         deletePending(pending.opId());
         return null;
+    }
+
+    // 仅本次领取者明确尚未调用 give 时可以退回 READY。
+    private void releaseUndelivered(String opId) {
+        plugin.async(() -> {
+            try { repo.releaseUndelivered(opId); }
+            catch (Exception e) { plugin.getLogger().severe("商店待发货退回失败，需核对: " + opId); }
+        });
     }
 
     private void deletePending(String opId) {

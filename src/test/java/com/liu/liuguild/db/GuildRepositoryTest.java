@@ -257,7 +257,12 @@ class GuildRepositoryTest {
         assertEquals(100, funds.balance(leader.uuid()));
         assertEquals(0, repo.loadGuild("seller").points());
         // 正常购买：扣 10 个人资金，工会 +9 点数，库存 10→8
-        assertTrue(shop.purchase("sale", "seller", leader.uuid(), 2, 5, 10, 9));
+        shop.savePending(new com.liu.liuguild.shop.ShopRepository.Pending("order", leader.uuid(), "seller",
+                "BUY", "sale", "opaque", 2, "PREPARED", "before", null));
+        assertTrue(shop.purchase("sale", "seller", leader.uuid(), 2, 5, 10, 9, "order"));
+        assertTrue(shop.claimDelivery("order"));
+        assertFalse(shop.purchase("sale", "seller", leader.uuid(), 2, 5, 10, 9, "order"));
+        assertFalse(shop.claimDelivery("order"));
         assertEquals(90, funds.balance(leader.uuid()));
         assertEquals(9, repo.loadGuild("seller").points());
         assertEquals(0, repo.loadGuild("seller").bank());

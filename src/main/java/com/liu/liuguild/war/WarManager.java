@@ -3159,6 +3159,7 @@ public final class WarManager implements GuildModule {
                 Player p = plugin.player(u);
                 if (p != null) {
                     plugin.warPets().enforce(p);
+                    if (plugin.mcmmo() != null) plugin.mcmmo().enforce(p);
                 }
             }
         }
@@ -3220,9 +3221,6 @@ public final class WarManager implements GuildModule {
         long now = System.currentTimeMillis();
         pruneStaleMirrors(now);
         expireReconnects(now);
-        if (plugin.warPets() != null) {
-            plugin.warPets().enforceWarPlayers();
-        }
         // 分帧发放：结算期与启动补偿共用同一队列，每 tick 最多处理一批。
         drainSettlements(Math.max(1, conf().settleBatchPerTick));
         if (sessions.isEmpty()) {
@@ -4526,6 +4524,7 @@ public final class WarManager implements GuildModule {
         plugin.gui().closeMenu(player);
         plugin.kits().closeTransientInventory(player);
         plugin.kits().flushCraftingGrid(player);
+        if (plugin.mcmmo() != null) plugin.mcmmo().enforce(player);
         if (plugin.warPets() != null) {
             plugin.warPets().enforce(player);
         }
@@ -4743,6 +4742,7 @@ public final class WarManager implements GuildModule {
         // 否则玩家会永久卡在旁观模式（此前无快照直接还原，SPECTATOR 不会恢复）。
         plugin.kits().closeTransientInventory(player);
         plugin.kits().flushCraftingGrid(player);
+        if (plugin.mcmmo() != null) plugin.mcmmo().enforce(player);
         if (plugin.warPets() != null) {
             plugin.warPets().enforce(player);
         }

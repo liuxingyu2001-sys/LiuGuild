@@ -41,6 +41,8 @@ public final class WarPetHook implements Listener {
     private Method myPetManager;
     private Method myPetGet;
     private Method myPetRemove;
+    private Method myPetStatus;
+    private boolean warned;
 
     public WarPetHook(LiuGuild plugin) {
         this.plugin = plugin;
@@ -70,7 +72,7 @@ public final class WarPetHook implements Listener {
 
     /** 每秒由工会战 tick 调用，清掉战斗中仍存活的宠物，防止插件绕过召唤事件。 */
     public void enforceWarPlayers() {
-        if (!available() || plugin.war() == null || !plugin.settings().main.petsBlockInWar) {
+        if ((!available() && myPetManager == null) || plugin.war() == null || !plugin.settings().main.petsBlockInWar) {
             return;
         }
         for (Player player : Bukkit.getOnlinePlayers()) {
@@ -140,22 +142,27 @@ public final class WarPetHook implements Listener {
             return;
         }
         ClassLoader loader = dependency.getClass().getClassLoader();
-        myPetCallEvent = eventClass(loader, "de.Keyle.MyPet.api.event.MyPetCallEvent");
-        myPetActivatedEvent = eventClass(loader, "de.Keyle.MyPet.api.event.MyPetActivatedEvent");
-        myPetJoinEvent = eventClass(loader, "de.Keyle.MyPet.api.event.MyPetPlayerJoinEvent");
+        myPetCallEvent = eventClass(loader, "de.Keyle.MyPet.api.event.PetCallEvent");
+        myPetActivatedEvent = eventClass(loader, "de.Keyle.MyPet.api.event.PetActivatedEvent");
+        myPetJoinEvent = eventClass(loader, "de.Keyle.MyPet.api.event.PetPlayerJoinEvent");
         try {
             Class<?> api = Class.forName("de.Keyle.MyPet.MyPetApi", false, loader);
-            myPetManager = api.getMethod("getMyPetManager");
-            Class<?> manager = Class.forName("de.Keyle.MyPet.api.repository.MyPetManager", false, loader);
-            myPetGet = manager.getMethod("getMyPet", Player.class);
-            Class<?> pet = Class.forName("de.Keyle.MyPet.api.entity.MyPet", false, loader);
+            myPetManager = api.getMethod("getPetManager");
+            Class<?> manager = Class.forName("de.Keyle.MyPet.api.repository.PetManager", false, loader);
+            myPetGet = manager.getMethod("getPets", Player.class);
+            Class<?> pet = Class.forName("de.Keyle.MyPet.api.entity.Pet", false, loader);
             myPetRemove = pet.getMethod("removePet");
+            myPetStatus = pet.getMethod("getStatus");
         } catch (ReflectiveOperationException | LinkageError ignored) {
+            plugin.getLogger().warning("MyPet 清理接口不可用: " + ignored);
             myPetManager = null;
             myPetGet = null;
             myPetRemove = null;
         }
-        myPet = myPetCallEvent != null || myPetManager != null;
+        myPet = myPetCallEvent != null && myPetManager != null;
+        var hit = eventClass(loader, "de.Keyle.MyPet.api.event.PetOnHitSkillEvent");
+        if (hit != null) registerEvent(hit, this::suppressMyPetCall);
+        if (myPetCallEvent == null) plugin.getLogger().warning("MyPet 召唤事件不可用，请核对版本");
         if (myPetCallEvent != null) {
             registerEvent(myPetCallEvent, this::suppressMyPetCall);
         }
@@ -225,10 +232,6 @@ public final class WarPetHook implements Listener {
         if (uuid == null || plugin.war() == null || !plugin.settings().main.petsBlockInWar) {
             return false;
         }
-        Player player = Bukkit.getPlayer(uuid);
-        if (player != null && player.hasPermission("liuguild.admin")) {
-            return false;
-        }
         return plugin.war().isWarRestricted(uuid);
     }
 
@@ -261,7 +264,7 @@ public final class WarPetHook implements Listener {
     }
 
     private void removeMyPet(Player player) {
-        if (!myPet || player == null || !player.isOnline()
+        if (player == null || !player.isOnline()
                 || !restricted(player.getUniqueId())
                 || myPetManager == null || myPetGet == null || myPetRemove == null) {
             return;
@@ -271,11 +274,16 @@ public final class WarPetHook implements Listener {
             if (manager == null) {
                 return;
             }
-            Object pet = myPetGet.invoke(manager, player);
-            if (pet != null) {
-                myPetRemove.invoke(pet);
+            // 4.1.4 的 getPet 只返回主宠，必须枚举全部已激活宠物。
+            if (myPetGet.invoke(manager, player) instanceof List<?> pets) {
+                for (Object pet : pets) {
+                    if (pet != null && myPetStatus.invoke(pet) instanceof Enum<?> state && "Here".equals(state.name()))
+                        myPetRemove.invoke(pet);
+                }
             }
         } catch (ReflectiveOperationException | LinkageError ignored) {
+            if (!warned) plugin.getLogger().warning("MyPet 战中收回失败: " + ignored);
+            warned = true;
         }
     }
 
@@ -305,7 +313,7 @@ public final class WarPetHook implements Listener {
             if (value instanceof Player player) {
                 return player;
             }
-            // MyPetPlayerJoinEvent#getPlayer 返回 MyPetPlayer，需要再取一次 Bukkit Player。
+            // PetPlayerJoinEvent#getPlayer 返回 MyPetPlayer，需要再取一次 Bukkit Player。
             if (value != null) {
                 Object nested = value.getClass().getMethod("getPlayer").invoke(value);
                 if (nested instanceof Player player) {

@@ -263,7 +263,7 @@ public final class SeasonService implements GuildModule, Listener {
         }
     }
     private void process(SeasonRepository.Event event,List<SeasonRepository.Entry> entries) {
-        if("REGISTERING".equals(event.state())) {
+        if("REGISTERING".equals(event.state()) && System.currentTimeMillis() < event.until()) {
             if(seen.add(event.id())) registerLocal(event);
             else retryRegistrations(event.id());
         } else {
@@ -409,6 +409,8 @@ public final class SeasonService implements GuildModule, Listener {
         if(guild==null || !guild.id().equals(entry.guild()) || guild.level()<mode.minLevel) return;
         capturedOnce.add(entry.player());
         capturing.add(entry.player());
+        if (plugin.warPets() != null) plugin.warPets().enforce(player);
+        if (plugin.mcmmo() != null) plugin.mcmmo().enforce(player);
         plugin.gui().closeMenu(player);
         if(plugin.buffs()!=null) plugin.buffs().suspend(player);
         KitService.Snapshot snap=plugin.kits().snapshot(player);

@@ -574,10 +574,15 @@ public final class GuildRepository {
 
     /** 原子增减银行余额；余额不足时返回 false。 */
     public boolean addBank(String guildId, long delta) throws SQLException {
+        try (var c = db.source().getConnection()) {
+            return addBank(c, guildId, delta);
+        }
+    }
+
+    public boolean addBank(Connection c, String guildId, long delta) throws SQLException {
         if (delta == Long.MIN_VALUE) return false;
         String sql = "UPDATE `" + db.t("guilds") + "` SET `bank`=`bank`+? WHERE `guild_id`=? AND `bank`>=? AND `bank`<=?";
-        try (Connection c = db.source().getConnection();
-             PreparedStatement ps = c.prepareStatement(sql)) {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setLong(1, delta);
             ps.setString(2, guildId);
             ps.setLong(3, delta < 0 ? -delta : 0);
