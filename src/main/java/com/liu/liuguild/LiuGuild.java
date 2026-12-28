@@ -60,6 +60,10 @@ public final class LiuGuild extends JavaPlugin {
         return battles.busy(id) ? "BUSY" : war.battleStatus(id);
     }
 
+    public boolean rallyGuard(UUID id) {
+        return battles.busy(id) || war.rallyGuard(id);
+    }
+
     public boolean draftBusy(UUID id) {
         return !"FREE".equals(battles.peer(id));
     }

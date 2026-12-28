@@ -34,6 +34,7 @@ public final class WarSettings {
     public int settleBatchPerTick = 8;
     /** 匹配成功后是否自动把双方在线成员强制传送进竞技场并参战（无需手动 /guild war join）。 */
     public boolean autoEnter = true;
+    public boolean rallyEnabled = true;
 
     /** 双方都有人就绪后提前开战，不等完整的准备倒计时。 */
     public boolean fastStart = true;
@@ -71,6 +72,7 @@ public final class WarSettings {
         s.bossBarEnabled = c.getBoolean("war.bossbar", s.bossBarEnabled);
         s.settleBatchPerTick = Math.max(1, Math.min(200, c.getInt("war.settle-batch-per-tick", s.settleBatchPerTick)));
         s.autoEnter = c.getBoolean("war.auto-enter", s.autoEnter);
+        s.rallyEnabled = c.getBoolean("war.rally-enabled", s.rallyEnabled);
         s.fastStart = c.getBoolean("war.fast-start", s.fastStart);
         s.fastStartMinPrepareSeconds = Math.max(0, Math.min(30,
                 c.getInt("war.fast-start-min-prepare-seconds", s.fastStartMinPrepareSeconds)));

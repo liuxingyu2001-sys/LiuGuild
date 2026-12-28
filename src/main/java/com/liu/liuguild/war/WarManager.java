@@ -198,6 +198,7 @@ public final class WarManager implements GuildModule {
     private final java.util.Deque<Runnable> settleQueue = new java.util.concurrent.ConcurrentLinkedDeque<>();
     /** 跨服参赛者的出发地（赛后返程）；崩溃后可由 guild_war_origins 恢复。 */
     private final Map<UUID, WarOrigin> originOf = new ConcurrentHashMap<>();
+    private final GuildRally rally = new GuildRally();
     /** 已发出、等待承办服 ACK 的匹配（只由发起匹配的服务器持有）。 */
     private final Map<String, PendingMatch> pendingMatches = new ConcurrentHashMap<>();
     /** 认领失败的承办服冷却（本服视角），避免对离线承办服每 30 秒重复配对。 */
@@ -810,8 +811,22 @@ public final class WarManager implements GuildModule {
         return checkingLogin.containsKey(id) ? "CHECKING" : "FREE";
     }
 
+    public boolean rallyGuard(UUID id) {
+        return checkingLogin.containsKey(id) || isWarRestricted(id) || returning.contains(id)
+                || restoringGear.contains(id) || capturing.contains(id) || localSnap.containsKey(id)
+                || delayedReturns.containsKey(id) || returnWar.containsKey(id);
+    }
+
+    boolean proxyRally() { return conf().rallyEnabled && rally.enabled(); }
+    boolean seasonGranted(String event, UUID id) { return rally.admitted("season:" + event, id); }
+    boolean activityBusy(UUID id) { return rally.blocked(id); }
+
     private boolean denyDraft(Player player) {
         if (player == null) return true;
+        if (rally.blocked(player.getUniqueId())) {
+            player.sendMessage("§e其他活动占用中或 Redis 协调尚未就绪。");
+            return true;
+        }
         if (!plugin.draftBusy(player.getUniqueId())) return false;
         player.sendMessage("§c请先退出战纹混战或匹配队列，等待传送结束后再参加工会战。");
         return true;
@@ -827,6 +842,13 @@ public final class WarManager implements GuildModule {
     }
 
     /** 玩家是否处于工会战或旁观状态（禁止打开面板/菜单、禁止外部传送、禁止传送指令）。 */
+    boolean readyForRally(UUID id) {
+        return !rally.blocked(id) && !checkingLogin.containsKey(id) && !isWarRestricted(id) && !capturing.contains(id)
+                && !returning.contains(id) && !delayedReturns.containsKey(id) && !localSnap.containsKey(id)
+                && !plugin.battles().busy(id) && !plugin.draftBusy(id)
+                && (plugin.sparrow() == null || plugin.sparrow().playerReady(id));
+    }
+
     public boolean isWarRestricted(UUID uuid) {
         return uuid != null && (restoringGear.contains(uuid) || (plugin.seasons() != null && plugin.seasons().restricted(uuid)) || isInWar(uuid) || spectators.contains(uuid) || sideOf.containsKey(uuid));
     }
@@ -1826,6 +1848,12 @@ public final class WarManager implements GuildModule {
                     try {
                         UUID uuid = UUID.fromString(data.get("player"));
                         if (!session.rejected.contains(uuid)) {
+                            String encoded = data.get("origin");
+                            if (encoded != null && !encoded.isBlank()) {
+                                WarOrigin origin = parseOrigin(uuid, new String(java.util.Base64.getDecoder().decode(encoded),
+                                        java.nio.charset.StandardCharsets.UTF_8));
+                                if (origin != null && warId.equals(origin.warId())) session.origins.putIfAbsent(uuid, origin);
+                            }
                             session.accepted.add(uuid);
                         }
                     } catch (RuntimeException ignored) {
@@ -1840,12 +1868,14 @@ public final class WarManager implements GuildModule {
                     try {
                         UUID uuid = UUID.fromString(data.get("player"));
                         session.accepted.remove(uuid);
+                        session.origins.remove(uuid);
                         session.rejected.add(uuid);
                     } catch (RuntimeException ignored) {
                     }
                 }
             }
             case "WAR_ACCEPT_GO" -> {
+                if (proxyRally()) return;
                 if (plugin.serverId().equals(data.get("server"))) {
                     return;
                 }
@@ -1858,12 +1888,20 @@ public final class WarManager implements GuildModule {
                 if (raw == null || raw.isBlank()) {
                     return;
                 }
+                long expires = parseLong(data.get("expires"), 0L);
                 plugin.sync(() -> {
+                    if (System.currentTimeMillis() > expires) return;
                     for (String s : raw.split(",")) {
                         try {
                             Player p = plugin.player(UUID.fromString(s));
-                            if (p != null && p.isOnline() && !w.containsPlayer(p.getUniqueId())) {
-                                join(p);
+                            if (p == null || !p.isOnline() || p.isDead() || !p.hasPermission("liuguild.war")
+                                    || w.containsPlayer(p.getUniqueId()) || !readyForRally(p.getUniqueId())) continue;
+                            Guild memberGuild = plugin.guilds().guildOf(p.getUniqueId());
+                            GuildWar live = memberGuild == null ? null : warOf(memberGuild.id());
+                            if (live != null && warId.equals(live.id()) && !isHostServer(live.hostServer())
+                                    && (live.state() == WarState.PREPARING || live.state() == WarState.ACTIVE)) {
+                                remoteAccepts.put(p.getUniqueId(), warId);
+                                transferToWar(p, live);
                             }
                         } catch (RuntimeException ignored) {
                         }
@@ -2276,8 +2314,7 @@ public final class WarManager implements GuildModule {
                 if (initiator != null && initiator.isOnline()) {
                     WarOrigin origin = originOf(initiator, war);
                     if (origin != null) {
-                        originOf.put(initiator.getUniqueId(), origin);
-                        saveOriginAsync(origin);
+                        session.origins.putIfAbsent(initiator.getUniqueId(), origin);
                     }
                 }
             }
@@ -2319,25 +2356,61 @@ public final class WarManager implements GuildModule {
         }
     }
 
-    /** 接受窗口关闭：先统一登记，再统一传送已接受玩家，最后进入准备阶段。 */
+    /** 接受窗口关闭后锁定名单，进入准备阶段再统一召集。 */
     private void finishAccept(GuildWar war, WarSession session) {
         session.acceptUntil = 0;
         session.acceptClosed = true;
         // 先进入准备阶段，再让接受者落位，这样 joinLocal 会把所有人冻结在准备点。
         beginPrepare(war);
-        for (UUID uuid : new java.util.ArrayList<>(session.accepted)) {
-            Player player = plugin.player(uuid);
-            if (player != null && player.isOnline()) {
-                joinLocal(player, war);
+        summonAccepted(session, System.currentTimeMillis());
+    }
+
+    /** 准备期内重试尚未入场的确认成员。只通知本场，离开过的玩家走原有重连流程。 */
+    private void summonAccepted(WarSession session, long now) {
+        GuildWar war = session.war;
+        if (!session.acceptClosed || (war.state() != WarState.PREPARING && !isFastLateJoin(war, now))) return;
+        List<String> remote = new ArrayList<>();
+        for (UUID id : List.copyOf(session.accepted)) {
+            if (!session.awaiting(id)) continue;
+            Player p = plugin.player(id);
+            if (p == null || !p.isOnline()) {
+                remote.add(id.toString());
+                continue;
             }
+            if (p.isDead() || !readyForRally(id) || !p.hasPermission("liuguild.war")) continue;
+            Guild guild = plugin.guilds().guildOf(id);
+            if (guild != null && war.involves(guild.id())) joinLocal(p, war, session.origins.get(id));
         }
-        if (plugin.bus() != null && plugin.bus().isReady()) {
-            String ids = session.accepted.stream().map(UUID::toString)
-                    .collect(java.util.stream.Collectors.joining(","));
+        if (!proxyRally() && !remote.isEmpty() && now >= session.nextSummon && plugin.bus() != null && plugin.bus().isReady()) {
+            session.nextSummon = now + 2000;
             plugin.publishAsync("WAR_ACCEPT_GO", CrossServerBus.map(
                     "war", war.id(), "host", war.hostServer(), "server", plugin.serverId(),
-                    "accepted", ids));
+                    "expires", Long.toString(now + 3500), "accepted", String.join(",", remote)));
         }
+    }
+
+    private void syncRally() {
+        long now = System.currentTimeMillis();
+        List<com.liurally.api.RallyLink.Ticket> tickets = new ArrayList<>();
+        for (WarSession session : List.copyOf(sessions.values())) {
+            for (UUID id : session.war.allPlayers()) {
+                tickets.add(GuildRally.ticket("match:" + session.war.id(), id, false));
+            }
+            if (!"match".equalsIgnoreCase(session.war.mode())) continue;
+            summonAccepted(session, now);
+            if (!conf().rallyEnabled) continue;
+            GuildWar war = session.war;
+            boolean go = session.acceptClosed && (war.state() == WarState.PREPARING || isFastLateJoin(war, now));
+            if (!go && war.state() != WarState.MATCHED) continue;
+            for (UUID id : session.accepted) {
+                if (session.awaiting(id) && !isWarRestricted(id) && !plugin.draftBusy(id)) {
+                    tickets.add(GuildRally.ticket("match:" + war.id(), id, go));
+                }
+            }
+        }
+        if (conf().rallyEnabled && plugin.seasons() != null) plugin.seasons().collectRally(tickets, now);
+        spectatorWar.forEach((id, war) -> tickets.add(GuildRally.ticket("match:" + war.id(), id, false)));
+        rally.publish(plugin, tickets);
     }
 
     /** 接受邀请：只登记，不传送；10 秒窗口结束后统一进场。 */
@@ -2349,17 +2422,15 @@ public final class WarManager implements GuildModule {
             plugin.messages().send(player, "war-join-locked");
             return;
         }
+        // 真正入场后再写返程记录，避免报名期间切服触发登录补偿。
         WarOrigin acceptOrigin = originOf(player, war);
-        if (acceptOrigin != null) {
-            originOf.put(player.getUniqueId(), acceptOrigin);
-            saveOriginAsync(acceptOrigin);
-        }
         WarSession session = session(war);
         if (session != null) {
             if (session.acceptClosed) {
                 plugin.messages().send(player, "war-join-locked");
                 return;
             }
+            if (acceptOrigin != null) session.origins.putIfAbsent(player.getUniqueId(), acceptOrigin);
             session.rejected.remove(player.getUniqueId());
             session.accepted.add(player.getUniqueId());
             plugin.messages().send(player, "war-accept-ok");
@@ -2368,9 +2439,11 @@ public final class WarManager implements GuildModule {
         // 非承办服：把接受结果发给承办服，由承办服在窗口结束时统一下发入场。
         if (plugin.bus() != null && plugin.bus().isReady()) {
             remoteAccepts.put(player.getUniqueId(), war.id());
+            String encoded = java.util.Base64.getEncoder().encodeToString(
+                    warPayload(war.id(), acceptOrigin).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             plugin.publishAsync("WAR_ACCEPT", CrossServerBus.map(
                     "war", war.id(), "host", war.hostServer(), "server", plugin.serverId(),
-                    "player", player.getUniqueId().toString()));
+                    "player", player.getUniqueId().toString(), "origin", encoded));
             plugin.messages().send(player, "war-accept-ok");
         } else {
             plugin.messages().send(player, "war-join-locked");
@@ -2863,6 +2936,8 @@ public final class WarManager implements GuildModule {
         if (uuid == null || war == null) {
             return candidate;
         }
+        WarSession booked = session(war);
+        if (booked != null && booked.origins.containsKey(uuid)) return booked.origins.get(uuid);
         WarOrigin saved = originOf.get(uuid);
         if (saved != null && war.id().equals(saved.warId())) {
             return saved;
@@ -3259,6 +3334,7 @@ public final class WarManager implements GuildModule {
         try {
             flushPendingTerminals();
             warTickInternal();
+            syncRally();
         } catch (Throwable t) {
             // 单次 tick 异常不能杀死重复任务，否则战斗永远无法结算/回收。
             plugin.getLogger().warning("工会战 tick 异常（任务继续运行）: " + t);
@@ -4214,6 +4290,7 @@ public final class WarManager implements GuildModule {
         if (session != null) {
             // 拒绝必须撤销之前的接受：否则接受窗口结束时仍会把玩家传送进场。
             session.accepted.remove(player.getUniqueId());
+            session.origins.remove(player.getUniqueId());
             session.rejected.add(player.getUniqueId());
             if (plugin.bus() != null && plugin.bus().isReady() && !isHostServer(war.hostServer())) {
                 plugin.publishAsync("WAR_ACCEPT_REJECT", CrossServerBus.map(
@@ -4473,15 +4550,17 @@ public final class WarManager implements GuildModule {
                 || spectators.contains(player.getUniqueId())) {
             return;
         }
+        WarSession booked = session(war);
+        if (booked != null && booked.origins.containsKey(player.getUniqueId())) {
+            origin = booked.origins.get(player.getUniqueId());
+        }
         WarOrigin savedOrigin = originOf.get(player.getUniqueId());
         if (savedOrigin != null && war.id().equals(savedOrigin.warId())) {
             origin = savedOrigin;
-        } else if (origin == null) {
-            // 先到的跨服玩家可能因场地未就绪被推迟，后续 autoEnter 重试时从内存补回出发地。
-            origin = savedOrigin;
         }
+        // 不使用其他场次遗留的返程坐标。
         long joinNow = System.currentTimeMillis();
-        WarSession joiningSession = session(war);
+        WarSession joiningSession = booked;
         if ("match".equalsIgnoreCase(war.mode()) && joiningSession != null
                 && joiningSession.acceptClosed && !joiningSession.accepted.contains(player.getUniqueId())
                 && !war.containsPlayer(player.getUniqueId())
@@ -4563,6 +4642,17 @@ public final class WarManager implements GuildModule {
             }
             return;
         }
+        if (!rally.admitted("match:" + war.id(), player.getUniqueId())) {
+            if (!rally.blocked(player.getUniqueId()) && session(war) != null && !war.containsPlayer(player.getUniqueId())) {
+                WarOrigin retryOrigin = origin;
+                plugin.syncDelayed(() -> {
+                    if (session(war) != null && player.isOnline() && !war.containsPlayer(player.getUniqueId())
+                            && rally.admitted("match:" + war.id(), player.getUniqueId())) joinLocal(player, war, retryOrigin);
+                }, 12L);
+            }
+            return;
+        }
+        if (joiningSession != null) joiningSession.entered.add(player.getUniqueId());
         roster.add(player.getUniqueId());
         sideOf.put(player.getUniqueId(), s);
         // 掉线可能发生在死亡观战倒计时中；重连后不能残留 handledLethal，否则下一次致命伤害会被吞掉。
@@ -4776,6 +4866,16 @@ public final class WarManager implements GuildModule {
                 || !modeOf(war).allowSpectators || !war.state().isLive()) return false;
         World world = arenaWorld(war);
         if (world == null) return false;
+        if (!rally.admitted("match:" + war.id(), player.getUniqueId())) {
+            if (!rally.blocked(player.getUniqueId())) {
+                plugin.syncDelayed(() -> {
+                    if (session(war) != null && player.isOnline() && rally.admitted("match:" + war.id(), player.getUniqueId()))
+                        spectateLocal(player, war, origin);
+                }, 12L);
+                return true;
+            }
+            return false;
+        }
         spectators.add(player.getUniqueId());
         spectatorWar.put(player.getUniqueId(), war);
         statWar.put(player.getUniqueId(), war);
@@ -6298,7 +6398,14 @@ public final class WarManager implements GuildModule {
         ArenaWorld dynamicArena;
         long phaseUntil;
         long acceptUntil;
-        boolean acceptClosed;
+        volatile boolean acceptClosed;
+        long nextSummon;
+        final Map<UUID, WarOrigin> origins = new ConcurrentHashMap<>();
+        final Set<UUID> entered = new HashSet<>();
+
+        boolean awaiting(UUID id) {
+            return accepted.contains(id) && !rejected.contains(id) && !entered.contains(id) && !war.containsPlayer(id);
+        }
         final java.util.Set<UUID> accepted = java.util.concurrent.ConcurrentHashMap.newKeySet();
         /** 明确拒绝过的玩家；防止跨服 WAR_ACCEPT 迟到后又把拒绝者加回 accepted。 */
         final java.util.Set<UUID> rejected = java.util.concurrent.ConcurrentHashMap.newKeySet();

@@ -72,6 +72,22 @@ public final class SeasonService implements GuildModule, Listener {
     }
     public boolean busy() { return current!=null; }
     private final Set<UUID> pendingTravel = new HashSet<>();
+    private Set<UUID> rallyCandidates = Set.of();
+    private long rosterAt;
+
+    void collectRally(List<com.liurally.api.RallyLink.Ticket> tickets, long now) {
+        if (current != null) {
+            for (UUID id : participants.keySet()) tickets.add(GuildRally.ticket("season:" + current.id(), id, false));
+        }
+        if (current == null || finishing || starting || worldLoading || world == null
+                || !"PREPARING".equals(current.state()) || now >= prepareUntil || now - rosterAt >= 3000) return;
+        for (UUID id : rallyCandidates) {
+            if (!participants.containsKey(id) && !capturing.contains(id) && !capturedOnce.contains(id)
+                    && !restoring.contains(id) && !plugin.draftBusy(id) && !plugin.war().isWarRestricted(id)) {
+                tickets.add(GuildRally.ticket("season:" + current.id(), id, true));
+            }
+        }
+    }
 
     public boolean pendingTravel(UUID id) { return pendingTravel.contains(id); }
 
@@ -286,6 +302,7 @@ public final class SeasonService implements GuildModule, Listener {
             if(current==null && "REGISTERING".equals(event.state())) {
                 if(plugin.war().currentWar()!=null) { cancelAsync(event.id()); return; }
                 capturedOnce.clear();
+                rallyCandidates=Set.of();
                 current=event;
                 mode=plugin.settings().war.modes.get(event.mode());
                 if(mode==null) { finish(true); return; }
@@ -318,21 +335,30 @@ public final class SeasonService implements GuildModule, Listener {
                 submit(() -> { try { repo.state(event.id(),"PREPARING",prepareUntil); } catch(Exception e) { failure(e); } });
                 announceRegistered(entries,"§6[工会赛季] §e"+guilds.size()+" 个工会进入混战准备阶段。");
             }
-            if("PREPARING".equals(current.state()) && !starting) {
+            if("PREPARING".equals(current.state()) && !starting && System.currentTimeMillis() < prepareUntil) {
+                rallyCandidates=GuildRally.qualified(entries,mode.minMembers,mode.teamSize);
+                rosterAt=System.currentTimeMillis();
                 for(var entry:entries) {
                     Player player=Bukkit.getPlayer(entry.player());
                     if(player!=null && !participants.containsKey(entry.player()) && !capturing.contains(entry.player()) && !capturedOnce.contains(entry.player()) && "REGISTERED".equals(entry.state())) admit(player,entry,entries);
                 }
             }
         }
-        if("PREPARING".equals(event.state()) && !plugin.war().isHostServer(event.host())) {
-            for(var entry:entries) {
-                WarMode selected=plugin.settings().war.modes.get(event.mode());
-                if(selected==null) continue;
-                var team=entries.stream().filter(e -> e.guild().equals(entry.guild())).sorted(Comparator.comparing(SeasonRepository.Entry::player)).toList();
-                if(team.size()<selected.minMembers || team.indexOf(entry)>=selected.teamSize) continue;
-                Player p=Bukkit.getPlayer(entry.player());
-                if(p!=null && plugin.war().isHostServer(entry.source()) && "REGISTERED".equals(entry.state()) && !plugin.war().isWarRestricted(p.getUniqueId())) transfer(p,event.host());
+        if (!plugin.war().proxyRally() && "PREPARING".equals(event.state()) && System.currentTimeMillis() < event.until()
+                && !plugin.war().isHostServer(event.host())) {
+            WarMode selected = plugin.settings().war.modes.get(event.mode());
+            if (selected == null) return;
+            Set<UUID> qualified = GuildRally.qualified(entries, selected.minMembers, selected.teamSize);
+            for (var entry : entries) {
+                if (!qualified.contains(entry.player())) continue;
+                // source 只用于返程；切服后由当前持有该连接的子服接力。
+                Player p = Bukkit.getPlayer(entry.player());
+                if (p == null || !p.isOnline() || p.isDead() || !p.hasPermission("liuguild.war")
+                        || !plugin.war().readyForRally(entry.player())) continue;
+                var guild = plugin.guilds().guildOf(entry.player());
+                if (guild != null && guild.id().equals(entry.guild()) && guild.level() >= selected.minLevel) {
+                    transfer(p, event.host());
+                }
             }
         }
     }
@@ -346,7 +372,7 @@ public final class SeasonService implements GuildModule, Listener {
         List<SeasonRepository.Entry> registrations=new ArrayList<>();
         for(var guild:plugin.guilds().all()) {
             if(guild.level()<selected.minLevel || plugin.war().warOf(guild.id())!=null) continue;
-            List<Player> players=plugin.guilds().onlineMembers(guild).stream().filter(p -> p.hasPermission("liuguild.war") && !plugin.draftBusy(p.getUniqueId()) && !plugin.war().isWarRestricted(p.getUniqueId())).sorted(Comparator.comparing(Player::getUniqueId)).toList();
+            List<Player> players=plugin.guilds().onlineMembers(guild).stream().filter(p -> p.hasPermission("liuguild.war") && !plugin.war().activityBusy(p.getUniqueId()) && !plugin.draftBusy(p.getUniqueId()) && !plugin.war().isWarRestricted(p.getUniqueId())).sorted(Comparator.comparing(Player::getUniqueId)).toList();
             // 最低人数在承办服汇总后检查，支持成员分散在多个子服。
             for(Player p:players) {
                 Location loc=p.getLocation();
@@ -414,12 +440,13 @@ public final class SeasonService implements GuildModule, Listener {
         if(plugin.bus()!=null && plugin.bus().transfer()!=null) plugin.bus().transfer().connect(player,host);
     }
     private void admit(Player player,SeasonRepository.Entry entry,List<SeasonRepository.Entry> all) {
+        if (!player.hasPermission("liuguild.war") || player.isDead()
+                || !plugin.war().readyForRally(player.getUniqueId())) return;
         if(plugin.draftBusy(player.getUniqueId())) return;
         if(plugin.war().isWarRestricted(player.getUniqueId())) return;
         if(System.currentTimeMillis()-arrivals.getOrDefault(player.getUniqueId(),0L)<3000) return;
         if(plugin.sparrow()!=null && !plugin.sparrow().playerReady(player.getUniqueId())) return;
-        List<SeasonRepository.Entry> team=all.stream().filter(e -> e.guild().equals(entry.guild())).sorted(Comparator.comparing(SeasonRepository.Entry::player)).toList();
-        if(team.size()<mode.minMembers || team.indexOf(entry)>=mode.teamSize) return;
+        if (!rallyCandidates.contains(entry.player()) || !plugin.war().seasonGranted(entry.event(),entry.player())) return;
         var guild=plugin.guilds().guildOf(player.getUniqueId());
         if(guild==null || !guild.id().equals(entry.guild()) || guild.level()<mode.minLevel) return;
         capturedOnce.add(entry.player());

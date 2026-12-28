@@ -14,6 +14,7 @@ depend:
 # 软依赖：缺少任意一个都不影响主流程启动，仅对应功能降级
 # liuitemlib 提供 lib:<物品库ID> 解析；装上后 GUI / 图标 / 套装可直接引用物品库
 softdepend:
+  - LiuRally
   - PlayerPoints
   - liudungeon
   - LiuChat

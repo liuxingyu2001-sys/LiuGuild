@@ -28,6 +28,9 @@ war:
   # 自动入场仅用于非 match 模式；match 已改为接受/拒绝确认制，不再强制传送。
   # 关闭后非 match 模式会在「匹配成功」消息里附带 [点击进入竞技场] 按钮。
   auto-enter: true
+  # 已确认的匹配战和赛季混战使用 LiuRally 召集。通过 Redis 协调活动占用。
+  # Velocity 和各活动子服需安装 LiuRally 2.0 并配置相同的 Redis 和前缀。
+  rally-enabled: true
   # 双方都有人就绪后提前开战（不必等完整 prepare-seconds）。
   # 最短仍会冻结 fast-start-min-prepare-seconds 秒；剩余在线成员可在开战后
   # fast-start-join-grace-seconds 秒内赶到并加入。
