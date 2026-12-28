@@ -474,6 +474,10 @@ zh_CN:
   checkin-line-cost: "  <gray>· <white>消耗金币 <red>-{cost}"
   checkin-line-guild-cost: "  <gray>· <white>消耗工会资金 <red>-{guild_cost}"
   checkin-line-points: "  <gray>· <white>个人工会资金 <yellow>+{points} <gray>（可在资金菜单捐献）"
+  checkin-in-progress: "<gray>签到正在结算，请稍候。"
+  guild-payment-wait: "<yellow>上一笔工会变更仍在确认，请稍候。"
+  guild-payment-review: "<red>工会变更扣款结果不明，请勿重复付款，请联系管理员核对。"
+  checkin-payment-review: "<red>签到金币交易未确认，请联系管理员核对。流水号 {id}"
   checkin-line-money: "  <gray>· <white>个人金币 <yellow>+{money}"
   checkin-success-footer: "<dark_gray>━━━━━━━━━━━━━━━━━━━━━━"
   # 签到消耗（仅当配置了 cost / guild-cost 时才会用到）

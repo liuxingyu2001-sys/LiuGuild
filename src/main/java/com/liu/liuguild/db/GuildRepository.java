@@ -1246,22 +1246,14 @@ public final class GuildRepository {
         }
     }
 
-    /** 关服时把本场已领取但未发放的奖励退回 PENDING，下次启动继续发。 */
-    public int releaseWarRewardsForWar(String warId) throws SQLException {
+    /** 已调用外部系统且结果不明的行禁止自动重试。 */
+    public void reviewWarReward(String warId, java.util.UUID player) throws SQLException {
         try (Connection c = db.source().getConnection();
              PreparedStatement ps = c.prepareStatement("UPDATE `" + db.t("guild_war_rewards")
-                     + "` SET `status`='PENDING',`claimed_at`=0 WHERE `war_id`=? AND `status`='PROCESSING'")) {
+                     + "` SET `status`='FAILED' WHERE `war_id`=? AND `player_uuid`=? AND `status`='PROCESSING'")) {
             ps.setString(1, warId);
-            return ps.executeUpdate();
-        }
-    }
-
-    /** 关服时把所有已领取未发放的奖励退回 PENDING（下次启动继续补发）。 */
-    public int releaseAllProcessingWarRewards() throws SQLException {
-        try (Connection c = db.source().getConnection();
-             PreparedStatement ps = c.prepareStatement("UPDATE `" + db.t("guild_war_rewards")
-                     + "` SET `status`='PENDING',`claimed_at`=0 WHERE `status`='PROCESSING'")) {
-            return ps.executeUpdate();
+            ps.setString(2, player.toString());
+            ps.executeUpdate();
         }
     }
 
@@ -1290,7 +1282,7 @@ public final class GuildRepository {
     public void markWarRewardDone(String warId, java.util.UUID player) throws SQLException {
         try (Connection c = db.source().getConnection();
              PreparedStatement ps = c.prepareStatement("UPDATE `" + db.t("guild_war_rewards")
-                     + "` SET `status`='DONE' WHERE `war_id`=? AND `player_uuid`=?")) {
+                     + "` SET `status`='DONE' WHERE `war_id`=? AND `player_uuid`=? AND `status` IN ('PROCESSING','PENDING')")) {
             ps.setString(1, warId);
             ps.setString(2, player.toString());
             ps.executeUpdate();

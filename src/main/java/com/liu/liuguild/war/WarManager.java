@@ -194,6 +194,7 @@ public final class WarManager implements GuildModule {
     private volatile long lastBroadcastSecond = -1;
     private volatile boolean settling;
     /** 结算阶段分帧发放的奖励任务队列（避免一次性在主线程阻塞）。 */
+    private final WarRewardQueue queuedRewards = new WarRewardQueue();
     private final java.util.Deque<Runnable> settleQueue = new java.util.concurrent.ConcurrentLinkedDeque<>();
     /** 跨服参赛者的出发地（赛后返程）；崩溃后可由 guild_war_origins 恢复。 */
     private final Map<UUID, WarOrigin> originOf = new ConcurrentHashMap<>();
@@ -397,35 +398,19 @@ public final class WarManager implements GuildModule {
         // 关服/插件卸载：绝不结算奖励。取消进行中的工会战并还原玩家与竞技场。
         for (WarSession session : new ArrayList<>(sessions.values())) {
             GuildWar war = session.war;
-            final String warId = war.id();
             final boolean wasSettling = war.state() == WarState.SETTLING;
             war.state(wasSettling ? WarState.ENDED : WarState.CANCELLED);
             session.settlementPending = false;
             cleanup(war, false);
-            if (wasSettling) {
-                try {
-                    warIo.submit(() -> {
-                        try {
-                            plugin.repo().releaseWarRewardsForWar(warId);
-                        } catch (Exception e) {
-                            plugin.getLogger().warning("关服释放未发完奖励失败: " + e.getMessage());
-                        }
-                    });
-                } catch (java.util.concurrent.RejectedExecutionException ignored) {
-                }
-            }
         }
         settlementPending = false;
-        // 无论是否结算中：正在领取/发放的行都退回 PENDING，避免重启后卡在 PROCESSING 变 FAILED。
-        try {
-            warIo.submit(() -> {
-                try {
-                    plugin.repo().releaseAllProcessingWarRewards();
-                } catch (Exception e) {
-                    plugin.getLogger().warning("关服释放奖励领取状态失败: " + e.getMessage());
-                }
-            });
-        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+        var unstarted = queuedRewards.close();
+        if (!unstarted.isEmpty()) {
+            try {
+                warIo.submit(() -> releaseUnstarted(unstarted));
+            } catch (java.util.concurrent.RejectedExecutionException ex) {
+                plugin.getLogger().warning("关服时未启动的奖励需核对：" + unstarted.size());
+            }
         }
         pendingRewardClaims.set(0);
         warIo.shutdown();
@@ -3476,6 +3461,10 @@ public final class WarManager implements GuildModule {
                 }
                 final boolean ok = claimed;
                 final java.util.List<com.liu.liuguild.db.GuildRepository.WarReward> claimedRows = ready;
+                if (!queuedRewards.track(claimedRows)) {
+                    releaseUnstarted(claimedRows);
+                    return;
+                }
                 plugin.sync(() -> finishEndWar(war, win, ok, claimedRows, stats));
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
@@ -3742,16 +3731,16 @@ public final class WarManager implements GuildModule {
                 WarSession queueSession = session(war);
                 (queueSession != null ? queueSession.settlements : settleQueue).add(() -> {
                     try {
-                        rewardService.grantPlayer(war, row, mode, granted, nominal);
+                        if (queuedRewards.start(row)) rewardService.grantPlayer(war, row, mode, granted, nominal);
                     } finally {
                         pendingRewardClaims.decrementAndGet();
                     }
                 });
             }
         } else {
-            // 模式已被删除：无法确定通行证/称号，直接把 outbox 标记完成，避免永久 PENDING。
+            // 模式缺失时无法核实奖励口径，保留人工核查记录。
             for (com.liu.liuguild.db.GuildRepository.WarReward row : rewards) {
-                rewardService.markDone(row);
+                if (queuedRewards.start(row)) rewardService.review(row, "奖励模式已删除");
             }
         }
         publishState(war, true);
@@ -3783,12 +3772,16 @@ public final class WarManager implements GuildModule {
             if (rows.isEmpty()) {
                 return;
             }
+            if (!queuedRewards.track(rows)) {
+                releaseUnstarted(rows);
+                return;
+            }
             plugin.sync(() -> {
                 for (com.liu.liuguild.db.GuildRepository.WarReward row : rows) {
                     pendingRewardClaims.incrementAndGet();
                     settleQueue.add(() -> {
                         try {
-                            settlePersistedReward(row);
+                            if (queuedRewards.start(row)) settlePersistedReward(row);
                         } finally {
                             pendingRewardClaims.decrementAndGet();
                         }
@@ -3798,11 +3791,20 @@ public final class WarManager implements GuildModule {
         });
     }
 
+    private void releaseUnstarted(java.util.List<com.liu.liuguild.db.GuildRepository.WarReward> rows) {
+        for (var row : rows) {
+            try {
+                plugin.repo().releaseWarReward(row.warId(), row.player());
+            } catch (Exception failure) {
+                plugin.getLogger().warning("释放本服未开始的工会战奖励失败 " + row + " " + failure);
+            }
+        }
+    }
+
     private void settlePersistedReward(com.liu.liuguild.db.GuildRepository.WarReward row) {
         WarMode mode = mode(row.mode());
         if (mode == null) {
-            // 模式已删除：没有通行证/称号配置，直接完成，避免行永久占用。
-            rewardService.markDone(row);
+            rewardService.review(row, "补发时奖励模式已删除");
             return;
         }
         rewardService.grantRecovered(row, mode);

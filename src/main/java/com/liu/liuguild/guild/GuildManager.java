@@ -11,6 +11,7 @@ import com.liu.liuguild.api.event.GuildLevelUpEvent;
 import com.liu.liuguild.config.GuildSettings;
 import com.liu.liuguild.config.IconDef;
 import com.liu.liuguild.crossserver.CrossServerBus;
+import com.liu.liuguild.db.CheckinLedger;
 import com.liu.liuguild.model.Guild;
 import com.liu.liuguild.model.GuildMember;
 import com.liu.liuguild.model.GuildRank;
@@ -56,6 +57,8 @@ public final class GuildManager {
     private final GuildRanking ranking;
     /** 本地写版本；异步全量重载发现版本变化时丢弃旧快照重试，避免覆盖刚发生的变更。 */
     private final java.util.concurrent.atomic.AtomicLong mutationVersion = new java.util.concurrent.atomic.AtomicLong();
+    private final Set<UUID> awaitingChanges = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> checkingIn = ConcurrentHashMap.newKeySet();
     /** 正在写库的会长转让；防止并发双击把旧会长降级两次/覆盖新转让。 */
     private final Set<String> transfers = ConcurrentHashMap.newKeySet();
     /**
@@ -295,8 +298,10 @@ public final class GuildManager {
             return false;
         }
         pendingTags.add(normTag);
-        if (c.createCost > 0 && !player.hasPermission("liuguild.create.free")
-                && !plugin.economy().has(player, c.createCost)) {
+        // 退款只认本次实际扣费。写库期间玩家可能离线、权限变化或切换经济后端。
+        double chargedAmount = c.createCost > 0 && plugin.economy().available()
+                && !player.hasPermission("liuguild.create.free") ? c.createCost : 0;
+        if (chargedAmount > 0 && !plugin.economy().has(player, chargedAmount)) {
             pendingNames.remove(normName);
             pendingTags.remove(normTag);
             plugin.messages().send(player, "create-cost-missing", "cost", plugin.economy().format(c.createCost));
@@ -312,27 +317,38 @@ public final class GuildManager {
         GuildMember leader = new GuildMember(player.getUniqueId(), player.getName(), id,
                 GuildRank.LEADER, now, 0, 0, 0);
         g.putMember(leader);
-        boolean charged = c.createCost <= 0 || player.hasPermission("liuguild.create.free")
-                || plugin.economy().withdraw(player, c.createCost);
-        if (!charged) {
-            pendingNames.remove(normName);
-            pendingTags.remove(normTag);
-            plugin.messages().send(player, "create-cost-missing", "cost", plugin.economy().format(c.createCost));
-            return false;
-        }
-
-        mutationVersion.incrementAndGet();
-        guilds.put(id, g);
-        memberIndex.put(player.getUniqueId(), id);
-        rebuildIndexes();
-        plugin.async(() -> {
-            try {
-                if (plugin.repo().nameOrTagTaken(cleanName, tagValue, id)) {
-                    rollbackCreate(player, g, id, c, "create-name-taken");
+        return payForChange(player, chargedAmount, "create/" + id,
+                () -> !isInGuild(player.getUniqueId()), () -> {
+                    pendingNames.remove(normName);
+                    pendingTags.remove(normTag);
+                }, "create-cost-missing", () -> {
+            mutationVersion.incrementAndGet();
+            guilds.put(id, g);
+            memberIndex.put(player.getUniqueId(), id);
+            rebuildIndexes();
+            plugin.async(() -> {
+                try {
+                    if (plugin.repo().nameOrTagTaken(cleanName, tagValue, id)) {
+                        rollbackCreate(player, g, id, chargedAmount, "create-name-taken");
+                        return;
+                    }
+                    plugin.repo().insertGuildWithLeader(g, leader);
+                } catch (Exception e) {
+                    if (com.liu.liuguild.db.GuildRepository.isDuplicateKey(e)) {
+                        plugin.getLogger().info("创建工会名称/标签冲突（并发）: " + cleanName);
+                        rollbackCreate(player, g, id, chargedAmount, "create-name-taken");
+                    } else {
+                        plugin.getLogger().warning("创建工会写库失败: " + e.getMessage());
+                        rollbackCreate(player, g, id, chargedAmount, "create-failed");
+                    }
                     return;
                 }
-                plugin.repo().insertGuildWithLeader(g, leader);
-                plugin.broadcastGuildChange(id);
+                // 创建已提交，通知失败不应撤销本地工会或退还创建费。
+                try {
+                    plugin.broadcastGuildChange(id);
+                } catch (RuntimeException e) {
+                    plugin.getLogger().warning("工会已创建但广播失败 guild=" + id + " " + e);
+                }
                 plugin.sync(() -> {
                     pendingNames.remove(normName);
                     pendingTags.remove(normTag);
@@ -342,31 +358,94 @@ public final class GuildManager {
                         plugin.webhook().guildCreate(g, player.getName());
                     }
                 });
-            } catch (Exception e) {
-                if (com.liu.liuguild.db.GuildRepository.isDuplicateKey(e)) {
-                    plugin.getLogger().info("创建工会名称/标签冲突（并发）: " + cleanName);
-                    rollbackCreate(player, g, id, c, "create-name-taken");
-                } else {
-                    plugin.getLogger().warning("创建工会写库失败: " + e.getMessage());
-                    rollbackCreate(player, g, id, c, "create-failed");
-                }
-            }
+            });
         });
+    }
+
+    private boolean payForChange(Player payer, double amount, String action,
+                                 java.util.function.BooleanSupplier current, Runnable release,
+                                 String declined, Runnable apply) {
+        if (amount <= 0) {
+            apply.run();
+            return true;
+        }
+        UUID id = payer.getUniqueId();
+        if (!awaitingChanges.add(id)) {
+            release.run();
+            plugin.messages().send(payer, "guild-payment-wait");
+            return false;
+        }
+        var stage = plugin.economy().confirmed(payer, amount, false);
+        if (stage == null) {
+            try {
+                boolean paid;
+                try {
+                    paid = plugin.economy().transferChecked(payer, amount, false);
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                    release.run();
+                    plugin.getLogger().severe("工会扣款结果不明，请核账 player=" + id + " action=" + action
+                            + " amount=" + amount + " " + error);
+                    plugin.messages().send(payer, "guild-payment-review");
+                    return false;
+                }
+                if (!paid) {
+                    release.run();
+                    plugin.messages().send(payer, declined, "cost", plugin.economy().format(amount));
+                    return false;
+                }
+                apply.run();
+                return true;
+            } finally {
+                awaitingChanges.remove(id);
+            }
+        }
+        String detail = " player=" + id + " action=" + action + " amount=" + amount;
+        plugin.getLogger().info("工会变更等待扣款确认" + detail);
+        stage.whenComplete((paid, error) -> plugin.sync(() -> {
+            try {
+                if (error != null || paid == null) {
+                    release.run();
+                    plugin.getLogger().severe("工会扣款结果不明，请核账" + detail + " " + error);
+                    plugin.messages().send(payer, "guild-payment-review");
+                } else if (!paid) {
+                    release.run();
+                    plugin.messages().send(payer, declined, "cost", plugin.economy().format(amount));
+                } else if (!payer.isOnline() || !current.getAsBoolean()) {
+                    release.run();
+                    refundChange(payer, amount, action);
+                } else {
+                    apply.run();
+                }
+            } catch (RuntimeException | LinkageError failure) {
+                plugin.getLogger().severe("工会变更执行异常，请核账" + detail + " " + failure);
+            } finally {
+                awaitingChanges.remove(id);
+            }
+        }));
         return true;
     }
 
-    private void rollbackCreate(Player player, Guild guild, String id, GuildSettings settings, String message) {
+    private void refundChange(Player player, double amount, String action) {
+        String detail = " player=" + player.getUniqueId() + " action=" + action + " amount=" + amount;
+        var stage = plugin.economy().confirmed(player, amount, true);
+        if (stage == null) {
+            if (!plugin.economy().deposit(player, amount)) plugin.getLogger().severe("工会退款失败，请核账" + detail);
+            return;
+        }
+        var log = plugin.getLogger();
+        stage.whenComplete((paid, error) -> {
+            if (error != null || !Boolean.TRUE.equals(paid)) log.severe("工会退款未确认，请核账" + detail);
+        });
+    }
+
+    private void rollbackCreate(Player player, Guild guild, String id, double chargedAmount, String message) {
         plugin.sync(() -> {
             pendingNames.remove(Text.clean(guild.name()).toLowerCase(Locale.ROOT));
             pendingTags.remove(guild.tag().toLowerCase(Locale.ROOT));
             guilds.remove(id, guild);
             memberIndex.remove(player.getUniqueId(), id);
             rebuildIndexes();
-            if (settings.createCost > 0 && !player.hasPermission("liuguild.create.free")
-                    && plugin.economy().available()
-                    && !plugin.economy().deposit(player, settings.createCost)) {
-                plugin.getLogger().severe("工会创建回滚退款失败: 玩家=" + player.getUniqueId() + " guild=" + id);
-            }
+            if (chargedAmount > 0) refundChange(player, chargedAmount, "create/" + id);
             plugin.messages().send(player, message, "name", guild.name());
         });
     }
@@ -1104,73 +1183,76 @@ public final class GuildManager {
             pendingTags.remove(normTag);
             return false;
         }
-        if (cost > 0 && checkEconomy) {
-            if (!(actor instanceof Player payer)) {
-                pendingNames.remove(normName);
-                pendingTags.remove(normTag);
-                plugin.messages().send(actor, "players-only");
-                return false;
-            }
-            if (!plugin.economy().withdraw(payer, cost)) {
-                pendingNames.remove(normName);
-                pendingTags.remove(normTag);
-                plugin.messages().send(actor, "rename-cost-missing", "cost", plugin.economy().format(cost));
-                return false;
-            }
-        }
+        Runnable apply = () -> {
+            String oldTag = g.tag();
+            g.name(rawName);
+            g.tag(newTag);
+            rebuildIndexes();
+            lastRename.put(g.id(), System.currentTimeMillis());
+            final String actorName = actor.getName();
 
-        String oldTag = g.tag();
-        g.name(rawName);
-        g.tag(newTag);
-        rebuildIndexes();
-        lastRename.put(g.id(), System.currentTimeMillis());
-        final String actorName = actor.getName();
-
-        plugin.async(() -> {
-            boolean ok;
-            try {
-                ok = !plugin.repo().nameOrTagTaken(cleanName, newTag, g.id());
-                if (ok) {
-                    synchronized (g) { ok = plugin.repo().saveGuild(g, g.updatedAt()); }
+            plugin.async(() -> {
+                boolean ok;
+                try {
+                    ok = !plugin.repo().nameOrTagTaken(cleanName, newTag, g.id());
+                    if (ok) {
+                        synchronized (g) { ok = plugin.repo().saveGuild(g, g.updatedAt()); }
+                    }
+                } catch (Exception e) {
+                    ok = false;
+                    plugin.getLogger().warning("工会改名写库失败: " + e.getMessage());
                 }
-            } catch (Exception e) {
-                ok = false;
-                plugin.getLogger().warning("工会改名写库失败: " + e.getMessage());
-            }
-            final boolean success = ok;
-            plugin.sync(() -> {
-                pendingNames.remove(normName);
-                pendingTags.remove(normTag);
-                if (success) {
-                    plugin.broadcastGuildChange(g.id());
-                    if (plugin.audit() != null) {
-                        plugin.audit().record(g.id(), actor instanceof Player p ? p.getUniqueId() : null,
-                                actorName, admin ? "admin.rename" : "guild.rename", null, 0,
-                                oldName + " -> " + rawName);
+                final boolean success = ok;
+                plugin.sync(() -> {
+                    pendingNames.remove(normName);
+                    pendingTags.remove(normTag);
+                    if (success) {
+                        plugin.broadcastGuildChange(g.id());
+                        if (plugin.audit() != null) {
+                            plugin.audit().record(g.id(), actor instanceof Player p ? p.getUniqueId() : null,
+                                    actorName, admin ? "admin.rename" : "guild.rename", null, 0,
+                                    oldName + " -> " + rawName);
+                        }
+                        plugin.messages().send(actor, "rename-success", "old", oldName, "guild", rawName);
+                        plugin.guilds().notifyGuild(g.id(), plugin.messages().component("rename-broadcast",
+                                "player", actorName, "old", oldName, "guild", rawName), null);
+                        // 称号名里的 %liuguild_name% 下次渲染会自动变，但 Tab 前缀由 PlayerScoreboard
+                        // 缓存，需要让 PlayerTitle 重新读取并刷新在线成员。
+                        if (plugin.guildNameTitle() != null) {
+                            plugin.guildNameTitle().onGuildRenamed(g);
+                        }
+                    } else {
+                        // 回滚内存中的名字与自动生成的标签
+                        g.name(oldName);
+                        g.tag(oldTag);
+                        rebuildIndexes();
+                        lastRename.remove(g.id());
+                        if (cost > 0 && actor instanceof Player refundTo) {
+                            refundChange(refundTo, cost, "rename/" + g.id());
+                        }
+                        plugin.messages().send(actor, "create-name-taken", "name", rawName);
                     }
-                    plugin.messages().send(actor, "rename-success", "old", oldName, "guild", rawName);
-                    plugin.guilds().notifyGuild(g.id(), plugin.messages().component("rename-broadcast",
-                            "player", actorName, "old", oldName, "guild", rawName), null);
-                    // 称号名里的 %liuguild_name% 下次渲染会自动变，但 Tab 前缀由 PlayerScoreboard
-                    // 缓存，需要让 PlayerTitle 重新读取并刷新在线成员。
-                    if (plugin.guildNameTitle() != null) {
-                        plugin.guildNameTitle().onGuildRenamed(g);
-                    }
-                } else {
-                    // 回滚内存中的名字与自动生成的标签
-                    g.name(oldName);
-                    g.tag(oldTag);
-                    rebuildIndexes();
-                    lastRename.remove(g.id());
-                    if (cost > 0 && actor instanceof Player refundTo && plugin.economy().available()
-                            && !plugin.economy().deposit(refundTo, cost)) {
-                        plugin.getLogger().severe("工会改名回滚退款失败: 玩家=" + refundTo.getUniqueId() + " guild=" + g.id());
-                    }
-                    plugin.messages().send(actor, "create-name-taken", "name", rawName);
-                }
+                });
             });
-        });
-        return true;
+        };
+        if (cost <= 0 || !checkEconomy) {
+            apply.run();
+            return true;
+        }
+        Runnable release = () -> {
+            pendingNames.remove(normName);
+            pendingTags.remove(normTag);
+        };
+        if (!(actor instanceof Player payer)) {
+            release.run();
+            plugin.messages().send(actor, "players-only");
+            return false;
+        }
+        return payForChange(payer, cost, "rename/" + g.id(), () -> {
+            GuildMember member = g.member(payer.getUniqueId());
+            return guilds.get(g.id()) == g && oldName.equals(g.name()) && member != null
+                    && member.rank() == GuildRank.LEADER;
+        }, release, "rename-cost-missing", apply);
     }
 
     /**
@@ -1260,27 +1342,28 @@ public final class GuildManager {
             return false;
         }
         double cost = conf().iconChangeCost;
-        if (cost > 0) {
-            if (!plugin.economy().has(actor, cost) || !plugin.economy().withdraw(actor, cost)) {
-                plugin.messages().send(actor, "set-icon-cost-missing", "cost", plugin.economy().format(cost));
-                return false;
-            }
+        if (cost > 0 && !plugin.economy().has(actor, cost)) {
+            plugin.messages().send(actor, "set-icon-cost-missing", "cost", plugin.economy().format(cost));
+            return false;
         }
         String oldIcon = g.icon();
-        g.icon(iconId);
-        saveGuild(g, saved -> {
-            if (saved) {
-                plugin.messages().send(actor, "set-icon", "icon", def.display);
-                return;
-            }
-            // 落库失败必须恢复旧图标并退款，否则玩家付了钱却什么都没得到。
-            g.icon(oldIcon);
-            if (cost > 0 && plugin.economy().available() && !plugin.economy().deposit(actor, cost)) {
-                plugin.getLogger().severe("工会图标回滚退款失败: 玩家=" + actor.getUniqueId() + " guild=" + g.id());
-            }
-            plugin.messages().send(actor, "set-icon-failed");
+        return payForChange(actor, cost, "icon/" + g.id(), () -> {
+            var member = g.member(actor.getUniqueId());
+            return guilds.get(g.id()) == g && java.util.Objects.equals(oldIcon, g.icon()) && member != null
+                    && (member.rank() == GuildRank.LEADER || member.rank() == GuildRank.OFFICER && conf().officerSetNotice);
+        }, () -> {}, "set-icon-cost-missing", () -> {
+            g.icon(iconId);
+            saveGuild(g, saved -> {
+                if (saved) {
+                    plugin.messages().send(actor, "set-icon", "icon", def.display);
+                    return;
+                }
+                // 落库失败必须恢复旧图标并退款，否则玩家付了钱却什么都没得到。
+                g.icon(oldIcon);
+                if (cost > 0) refundChange(actor, cost, "icon/" + g.id());
+                plugin.messages().send(actor, "set-icon-failed");
+            });
         });
-        return true;
     }
 
     /** 同工会成员是否允许互相攻击；未单独设置时回退 guild.yml 的 friendly-fire。 */
@@ -1618,65 +1701,165 @@ public final class GuildManager {
                     "cost", String.valueOf(c.checkinGuildCost), "guild", g.name());
             return;
         }
-        if (c.checkinCost > 0 && !plugin.economy().withdraw(player, c.checkinCost)) {
-            plugin.messages().send(player, "checkin-cost-missing",
-                    "cost", plugin.economy().format(c.checkinCost));
+        if (!Double.isFinite(c.checkinCost) || !Double.isFinite(c.checkinMoney)) {
+            plugin.messages().send(player, "funds-failed");
             return;
         }
+        if (!checkingIn.add(player.getUniqueId())) {
+            plugin.messages().send(player, "checkin-in-progress");
+            return;
+        }
+        var attempt = new CheckinLedger.Attempt(UUID.randomUUID(), plugin.serverId(), player.getUniqueId(),
+                g.id(), today, c.checkinCost, c.checkinMoney);
+        var ledger = new CheckinLedger(plugin.db());
         int streak = GuildSettings.nextStreak(today, m.lastCheckin(), m.checkinStreak());
         long reward = GuildSettings.checkinReward(c.checkinPoints, c.checkinStreakBonus,
                 c.checkinMaxStreakBonus, streak);
         plugin.async(() -> {
-            boolean guildDebited = false;
             try {
-                // 工会点数扣费必须在同一异步路径内确认真实结果，失败时不能再“退款”出免费点数。
-                if (c.checkinGuildCost > 0) {
-                    guildDebited = plugin.repo().addPoints(g.id(), -c.checkinGuildCost);
-                    if (!guildDebited) {
-                        plugin.sync(() -> {
-                            if (c.checkinCost > 0) plugin.economy().deposit(player, c.checkinCost);
-                            plugin.messages().send(player, "checkin-guild-cost-missing",
-                                    "cost", String.valueOf(c.checkinGuildCost), "guild", g.name());
-                        });
-                        return;
-                    }
-                    pullPoints(g.id(), false);
-                }
-                boolean granted = new com.liu.liuguild.db.PersonalFundsRepository(plugin.db())
-                        .grantCheckin(player.getUniqueId(), today, reward);
-                if (!granted) {
-                    if (guildDebited) plugin.repo().addPoints(g.id(), c.checkinGuildCost);
-                    if (guildDebited) pullPoints(g.id(), false);
-                    plugin.sync(() -> {
-                        if (c.checkinCost > 0) plugin.economy().deposit(player, c.checkinCost);
-                        plugin.messages().send(player, "checkin-already");
-                    });
+                UUID pending = ledger.prepare(attempt);
+                if (pending != null) {
+                    checkingIn.remove(attempt.player());
+                    plugin.sync(() -> plugin.messages().send(player, "checkin-payment-review", "id", pending));
                     return;
                 }
-                plugin.sync(() -> completeCheckin(player, g, m, c, today, streak, reward));
-            } catch (java.sql.SQLException e) {
-                plugin.getLogger().severe("个人签到资金入账失败: " + e.getMessage());
-                if (guildDebited) {
-                    try { plugin.repo().addPoints(g.id(), c.checkinGuildCost); pullPoints(g.id(), false); }
-                    catch (Exception ignored) { }
+            } catch (java.sql.SQLException | RuntimeException e) {
+                plugin.getLogger().severe("签到流水创建失败 " + attempt + " " + e);
+                checkingIn.remove(attempt.player());
+                plugin.sync(() -> plugin.messages().send(player, "funds-failed"));
+                return;
+            }
+            plugin.sync(() -> {
+                Runnable proceed = () -> plugin.async(() -> settleCheckin(player, g, m, c, streak, reward, ledger, attempt));
+                if (attempt.cost() > 0) debitCheckin(player, ledger, attempt, proceed);
+                else proceed.run();
+            });
+        });
+    }
+
+    void debitCheckin(Player player, CheckinLedger ledger, CheckinLedger.Attempt attempt, Runnable proceed) {
+        if (player.isOnline()) {
+            var stage = plugin.economy().confirmed(player, attempt.cost(), false);
+            if (stage != null) {
+                stage.whenComplete((paid, error) -> plugin.sync(() ->
+                        afterCheckinDebit(player, ledger, attempt, proceed, paid, error)));
+                return;
+            }
+        }
+        boolean paid;
+        try {
+            paid = player.isOnline() && plugin.economy().transferChecked(player, attempt.cost(), false);
+        } catch (Exception | LinkageError failure) {
+            afterCheckinDebit(player, ledger, attempt, proceed, null, failure);
+            return;
+        }
+        afterCheckinDebit(player, ledger, attempt, proceed, paid, null);
+    }
+
+    private void afterCheckinDebit(Player player, CheckinLedger ledger, CheckinLedger.Attempt attempt,
+                                   Runnable proceed, Boolean paid, Throwable failure) {
+        if (failure == null && Boolean.TRUE.equals(paid)) {
+            proceed.run();
+            return;
+        }
+        checkingIn.remove(attempt.player());
+        if (failure != null || paid == null) {
+            plugin.getLogger().severe("签到扣费结果未知，请核账 " + attempt + " " + failure);
+            plugin.messages().send(player, "checkin-payment-review", "id", attempt.id());
+        } else {
+            finishCheckinPayment(ledger, attempt, "PREPARED", "DECLINED");
+            plugin.messages().send(player, "checkin-cost-missing", "cost", plugin.economy().format(attempt.cost()));
+        }
+    }
+
+    private void settleCheckin(Player player, Guild g, GuildMember m, GuildSettings c, int streak,
+                               long reward, CheckinLedger ledger, CheckinLedger.Attempt attempt) {
+        CheckinLedger.Result result;
+        try {
+            result = ledger.settle(attempt, c.checkinGuildCost, reward);
+        } catch (java.sql.SQLException | RuntimeException error) {
+            plugin.getLogger().severe("签到结算失败 " + attempt + " " + error);
+            // 提交响应丢失时可能已经入账。只有原流水仍为 PREPARED 才能发起退款。
+            if (attempt.cost() > 0) {
+                try {
+                    ledger.finish(attempt, "PREPARED", "REFUND_REVIEW");
+                } catch (java.sql.SQLException unknown) {
+                    checkingIn.remove(attempt.player());
+                    plugin.getLogger().severe("签到提交结果未知，请核账 " + attempt + " " + unknown);
+                    plugin.sync(() -> plugin.messages().send(player, "checkin-payment-review", "id", attempt.id()));
+                    return;
                 }
-                plugin.sync(() -> {
-                    if (c.checkinCost > 0) plugin.economy().deposit(player, c.checkinCost);
-                    plugin.messages().send(player, "funds-failed");
-                });
+            }
+            checkingIn.remove(attempt.player());
+            plugin.sync(() -> {
+                if (attempt.cost() > 0) creditCheckin(player, ledger, attempt, false, ignored -> {});
+                plugin.messages().send(player, "funds-failed");
+            });
+            return;
+        }
+        if (result == CheckinLedger.Result.GRANTED && c.checkinGuildCost > 0) pullPoints(g.id(), false);
+        plugin.sync(() -> {
+            checkingIn.remove(attempt.player());
+            if (result == CheckinLedger.Result.GRANTED) {
+                java.util.function.Consumer<Boolean> complete = moneyGiven ->
+                        completeCheckin(player, g, m, c, attempt.day(), streak, reward, moneyGiven);
+                if (attempt.reward() > 0) creditCheckin(player, ledger, attempt, true, complete);
+                else complete.accept(false);
+                return;
+            }
+            if (attempt.cost() > 0) creditCheckin(player, ledger, attempt, false, ignored -> {});
+            switch (result) {
+                case NOT_MEMBER -> plugin.messages().send(player, "not-in-guild");
+                case INSUFFICIENT -> plugin.messages().send(player, "checkin-guild-cost-missing",
+                        "cost", String.valueOf(c.checkinGuildCost), "guild", g.name());
+                default -> plugin.messages().send(player, "checkin-already");
+            }
+        });
+    }
+
+    void creditCheckin(Player player, CheckinLedger ledger, CheckinLedger.Attempt attempt, boolean reward,
+                       java.util.function.Consumer<Boolean> complete) {
+        double amount = reward ? attempt.reward() : attempt.cost();
+        String phase = reward ? "REWARD_REVIEW" : "REFUND_REVIEW";
+        java.util.function.Consumer<Boolean> finish = paid -> {
+            if (paid) {
+                finishCheckinPayment(ledger, attempt, phase, reward ? "DONE" : "REFUNDED");
+            } else {
+                plugin.getLogger().severe("签到入账未确认，请核账 " + phase + " " + attempt);
+                plugin.messages().send(player, "checkin-payment-review", "id", attempt.id());
+            }
+            complete.accept(paid);
+        };
+        var stage = plugin.economy().confirmed(player, amount, true);
+        if (stage != null) {
+            stage.whenComplete((paid, error) -> plugin.sync(() ->
+                    finish.accept(error == null && Boolean.TRUE.equals(paid))));
+            return;
+        }
+        boolean paid = false;
+        try {
+            paid = plugin.economy().transferChecked(player, amount, true);
+        } catch (Exception | LinkageError error) {
+            plugin.getLogger().severe("签到入账异常 " + attempt.id() + " " + error);
+        }
+        finish.accept(paid);
+    }
+
+    private void finishCheckinPayment(CheckinLedger ledger, CheckinLedger.Attempt attempt, String from, String to) {
+        plugin.async(() -> {
+            try {
+                ledger.finish(attempt, from, to);
+            } catch (java.sql.SQLException error) {
+                plugin.getLogger().severe("签到结果核销失败，勿重复入账 " + attempt + " " + to + " " + error);
             }
         });
     }
 
     private void completeCheckin(Player player, Guild g, GuildMember m, GuildSettings c,
-                                 long today, int streak, long reward) {
+                                 long today, int streak, long reward, boolean moneyGiven) {
         m.lastCheckin(today);
         m.checkinStreak(streak);
         saveMemberAsync(m);
-        boolean moneyGiven = c.checkinMoney > 0 && plugin.economy().available();
-        if (moneyGiven) {
-            plugin.economy().deposit(player, c.checkinMoney);
-        }
         Bukkit.getPluginManager().callEvent(new GuildCheckinEvent(g, player, streak, reward));
         // 分行提示：只列出实际发生的项目，0 / 未配置的不占行
         plugin.messages().sendRaw(player, "checkin-success-header", "streak", streak);

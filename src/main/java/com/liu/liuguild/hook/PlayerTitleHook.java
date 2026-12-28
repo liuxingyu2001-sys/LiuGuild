@@ -228,9 +228,15 @@ public final class PlayerTitleHook {
             return;
         }
         try {
-            setTitle.invoke(null, player, titleId);
-        } catch (Throwable ignored) {
+            grantChecked(player, titleId);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
         }
+    }
+
+    public void grantChecked(UUID player, int titleId) throws ReflectiveOperationException {
+        if (!available || titleId <= 0 || player == null) return;
+        Object result = setTitle.invoke(null, player, titleId);
+        if (Boolean.FALSE.equals(result)) throw new IllegalStateException("称号接口拒绝发放");
     }
 
     /** 玩家是否拥有该称号。 */

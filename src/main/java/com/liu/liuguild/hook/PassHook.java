@@ -181,18 +181,20 @@ public final class PassHook implements Listener {
      * 工会战奖励走这里，与任务进度互不影响。
      */
     public void addXp(UUID uuid, String passId, int amount) {
-        if (!apiAvailable || uuid == null || amount <= 0) {
-            return;
-        }
         try {
-            if (passId != null && !passId.isBlank()) {
-                addXpWithPass.invoke(null, uuid, passId.trim(), amount);
-            } else if (addXpDefault != null) {
-                addXpDefault.invoke(null, uuid, amount);
-            }
-        } catch (Throwable t) {
-            warnOnce("liupass 加经验失败: " + brief(t));
+            addXpChecked(uuid, passId, amount);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            warnOnce("liupass 加经验失败: " + brief(failure));
         }
+    }
+
+    public void addXpChecked(UUID uuid, String passId, int amount) throws ReflectiveOperationException {
+        if (!apiAvailable || uuid == null || amount <= 0) return;
+        boolean specific = passId != null && !passId.isBlank();
+        if (!specific && addXpDefault == null) throw new IllegalStateException("通行证无默认经验接口");
+        Object result = specific ? addXpWithPass.invoke(null, uuid, passId.trim(), amount)
+                : addXpDefault.invoke(null, uuid, amount);
+        if (Boolean.FALSE.equals(result)) throw new IllegalStateException("通行证经验接口拒绝发放");
     }
 
     /**

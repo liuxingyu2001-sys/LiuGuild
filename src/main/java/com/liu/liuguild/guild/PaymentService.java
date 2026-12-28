@@ -49,45 +49,64 @@ public final class PaymentService {
                 boolean allowed = guild != null && o.guild().equals(guild.id());
                 if (o.bankDelta() == 0 && player instanceof Player buyer)
                     allowed |= buyer.hasPermission("liuguild.admin");
+                if ("MONEY".equals(o.currency()) && (credit || (player.isOnline() && allowed))) {
+                    var stage = plugin.economy().confirmed(player, o.amount(), credit);
+                    if (stage != null) {
+                        stage.whenComplete((paid, error) -> plugin.sync(() -> {
+                            if (error != null || paid == null) review(o, phase, callback, error);
+                            else settle(o, phase, mutation, callback, paid);
+                        }));
+                        return;
+                    }
+                }
                 success = (credit || (player.isOnline() && allowed)) && switch (o.currency()) {
                     case "PLAYER_POINTS" -> new PlayerPointsHook().changeChecked(o.player(), o.amount(), credit);
                     case "MONEY" -> plugin.economy().transferChecked(player, o.amount(), credit);
                     default -> throw new IllegalArgumentException(o.currency());
                 };
             } catch (Exception | LinkageError e) {
-                plugin.getLogger().severe("外部交易结果未知，请核账 " + o.id() + ": " + e);
-                run(o, callback, () -> {
-                    ledger.move(o, phase, "REVIEW");
-                    finish(callback, Result.REVIEW);
-                });
+                review(o, phase, callback, e);
                 return;
             }
-            run(o, callback, () -> {
-                switch (phase) {
-                    case "CHARGING" -> {
-                        if (!success) {
-                            ledger.move(o, phase, "DECLINED");
-                            finish(callback, Result.DECLINED);
-                        } else if (ledger.move(o, phase, "CHARGED")) {
-                            // 落库异常保留 CHARGED，恢复线程只会领取尚未完成的扣款。
-                            if (ledger.move(o, "CHARGED", "DONE", mutation)) finish(callback, Result.SUCCESS);
-                            else refund(o, "CHARGED", callback);
-                        } else finish(callback, Result.REVIEW);
-                    }
-                    case "PAYING" -> {
-                        if (success && ledger.move(o, phase, "DONE")) finish(callback, Result.SUCCESS);
-                        else if (!success && ledger.move(o, phase, "REVERSE_DUE"))
-                            reverseBank(o, "REVERSE_DUE", callback);
-                        else finish(callback, Result.REVIEW);
-                    }
-                    case "REFUNDING" -> {
-                        boolean recorded = ledger.move(o, phase, success ? "REVERSED" : "REFUND_DUE");
-                        if (!success) plugin.getLogger().severe("退款未成功，等待重试 " + o.id());
-                        finish(callback, success && recorded ? Result.REVERSED : Result.REVIEW);
-                    }
-                    default -> throw new IllegalStateException(phase);
+            settle(o, phase, mutation, callback, success);
+        });
+    }
+
+    private void review(Order o, String phase, Consumer<Result> callback, Throwable failure) {
+        plugin.getLogger().severe("外部交易结果未知，请核账 " + o.id() + ": " + failure);
+        run(o, callback, () -> {
+            ledger.move(o, phase, "REVIEW");
+            finish(callback, Result.REVIEW);
+        });
+    }
+
+    private void settle(Order o, String phase, PaymentLedger.Mutation mutation,
+                        Consumer<Result> callback, boolean success) {
+        run(o, callback, () -> {
+            switch (phase) {
+                case "CHARGING" -> {
+                    if (!success) {
+                        ledger.move(o, phase, "DECLINED");
+                        finish(callback, Result.DECLINED);
+                    } else if (ledger.move(o, phase, "CHARGED")) {
+                        // 落库异常保留 CHARGED，恢复线程只会领取尚未完成的扣款。
+                        if (ledger.move(o, "CHARGED", "DONE", mutation)) finish(callback, Result.SUCCESS);
+                        else refund(o, "CHARGED", callback);
+                    } else finish(callback, Result.REVIEW);
                 }
-            });
+                case "PAYING" -> {
+                    if (success && ledger.move(o, phase, "DONE")) finish(callback, Result.SUCCESS);
+                    else if (!success && ledger.move(o, phase, "REVERSE_DUE"))
+                        reverseBank(o, "REVERSE_DUE", callback);
+                    else finish(callback, Result.REVIEW);
+                }
+                case "REFUNDING" -> {
+                    boolean recorded = ledger.move(o, phase, success ? "REVERSED" : "REFUND_DUE");
+                    if (!success) plugin.getLogger().severe("退款未成功，等待重试 " + o.id());
+                    finish(callback, success && recorded ? Result.REVERSED : Result.REVIEW);
+                }
+                default -> throw new IllegalStateException(phase);
+            }
         });
     }
 

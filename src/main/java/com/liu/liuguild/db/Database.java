@@ -265,6 +265,13 @@ public final class Database {
                     + ")" + engine);
             index(st, t("guild_shop") + "_guild", t("guild_shop"), "`guild_id`");
 
+            st.executeUpdate("CREATE TABLE IF NOT EXISTS `" + t("checkin_payments") + "` ("
+                    + "op_id VARCHAR(36) PRIMARY KEY,server_id VARCHAR(128) NOT NULL,player_uuid VARCHAR(36) NOT NULL,"
+                    + "guild_id VARCHAR(36) NOT NULL,checkin_day BIGINT NOT NULL,cost DOUBLE NOT NULL,reward DOUBLE NOT NULL,"
+                    + "phase VARCHAR(24) NOT NULL,updated_at BIGINT NOT NULL)" + engine);
+            index(st, t("checkin_payments") + "_review", t("checkin_payments"), "server_id,phase,updated_at");
+            index(st, t("checkin_payments") + "_day", t("checkin_payments"), "player_uuid,checkin_day,phase");
+
             st.executeUpdate("CREATE TABLE IF NOT EXISTS `" + t("guild_payments") + "` ("
                     + "op_id VARCHAR(36) PRIMARY KEY,server_id VARCHAR(128) NOT NULL,player_uuid VARCHAR(36) NOT NULL,"
                     + "guild_id VARCHAR(36) NOT NULL,action_type VARCHAR(32) NOT NULL,currency VARCHAR(24) NOT NULL,"

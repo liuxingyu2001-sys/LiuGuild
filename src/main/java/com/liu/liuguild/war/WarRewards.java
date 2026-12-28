@@ -67,14 +67,22 @@ final class WarRewards {
      */
     void grantPlayer(GuildWar war, GuildRepository.WarReward row, WarMode mode,
                      long guildFundsGranted, long guildFundsNominal) {
+        pay(row, mode, success -> finishGrant(war, row, mode, guildFundsGranted, guildFundsNominal, success));
+    }
+
+    private void finishGrant(GuildWar war, GuildRepository.WarReward row, WarMode mode,
+                             long guildFundsGranted, long guildFundsNominal, boolean success) {
         UUID uuid = row.player();
         boolean win = row.win();
         double money = row.money();
         int passXp = row.passXp();
         int titleId = row.titleId();
-        boolean hasTitle = titleId > 0 && plugin.playerTitle() != null;
+        boolean hasTitle = titleId > 0 && plugin.playerTitle() != null && plugin.playerTitle().available();
 
-        if (!pay(row, mode)) {
+        if (!success) {
+            // 指令只随现场结算执行，补发不重跑，避免因经济拒付漏掉独立的指令奖励。
+            Player online = plugin.player(uuid);
+            if (online != null) runCommands(online, win, mode, war);
             return;
         }
         markDone(row);
@@ -95,7 +103,7 @@ final class WarRewards {
             plugin.messages().sendRaw(player, "war-reward-line-funds-capped",
                     "cap", String.valueOf(mode.dailyGuildFundsCap));
         }
-        if (passXp > 0) {
+        if (passXp > 0 && plugin.pass() != null && plugin.pass().available()) {
             plugin.messages().sendRaw(player, "war-reward-line-pass",
                     "pass_xp", String.valueOf(passXp),
                     "pass", mode.passId == null || mode.passId.isBlank() ? "通行证" : mode.passId);
@@ -109,29 +117,82 @@ final class WarRewards {
 
     /** 补发已领取的历史奖励（不发消息、不执行指令奖励）。 */
     void grantRecovered(GuildRepository.WarReward row, WarMode mode) {
-        if (pay(row, mode)) {
-            markDone(row);
-        }
+        pay(row, mode, success -> {
+            if (success) markDone(row);
+        });
     }
 
-    /** @return true = 已成功发放；false = 已退回 PENDING/FAILED 等重试 */
-    private boolean pay(GuildRepository.WarReward row, WarMode mode) {
-        try {
-            if (row.money() > 0 && plugin.economy() != null && plugin.economy().available()) {
-                plugin.economy().deposit(plugin.offline(row.player()), row.money());
-            }
-            if (plugin.pass() != null && row.passXp() > 0) {
-                plugin.pass().addXp(row.player(), mode.passId, row.passXp());
-            }
-            if (row.titleId() > 0 && plugin.playerTitle() != null) {
-                plugin.playerTitle().grant(row.player(), row.titleId());
-            }
-            return true;
-        } catch (Throwable t) {
-            plugin.getLogger().warning("工会战玩家奖励发放失败（保留 outbox 待重试）: " + t);
-            release(row);
-            return false;
+    private void pay(GuildRepository.WarReward row, WarMode mode, java.util.function.Consumer<Boolean> done) {
+        if (row.money() <= 0) {
+            done.accept(finishPayment(row, mode, true, null));
+            return;
         }
+        var economy = plugin.economy();
+        boolean paid = false;
+        try {
+            if (economy != null && economy.available()) {
+                var player = plugin.offline(row.player());
+                var stage = economy.confirmed(player, row.money(), true);
+                if (stage != null) {
+                    stage.whenComplete((credit, error) -> plugin.sync(() ->
+                            done.accept(finishPayment(row, mode, credit, error))));
+                    return;
+                }
+                paid = economy.transferChecked(player, row.money(), true);
+            }
+        } catch (Exception | LinkageError failure) {
+            done.accept(finishPayment(row, mode, null, failure));
+            return;
+        }
+        done.accept(finishPayment(row, mode, paid, null));
+    }
+
+    private boolean finishPayment(GuildRepository.WarReward row, WarMode mode, Boolean paid, Throwable creditError) {
+        var pass = plugin.pass();
+        var title = plugin.playerTitle();
+        boolean hasPass = row.passXp() > 0 && pass != null && pass.available();
+        boolean hasTitle = row.titleId() > 0 && title != null && title.available();
+        String problem = null;
+        if (creditError != null || paid == null) {
+            problem = "金币结果不明 " + creditError;
+        } else if (!paid) {
+            if (!hasPass && !hasTitle) {
+                release(row);
+                return false;
+            }
+            problem = "金币未入账";
+        }
+        // 可选服务单独发放。混合奖励有任一结果不明时保留核对行，禁止连同已成功项重试。
+        List<String> outcomes = new ArrayList<>();
+        if (problem != null) outcomes.add(problem);
+        if (hasPass) {
+            try {
+                pass.addXpChecked(row.player(), mode.passId, row.passXp());
+            } catch (Exception | LinkageError failure) {
+                outcomes.add("通行证经验未确认 " + failure);
+            }
+        }
+        if (hasTitle) {
+            try {
+                title.grantChecked(row.player(), row.titleId());
+            } catch (Exception | LinkageError failure) {
+                outcomes.add("称号未确认 " + failure);
+            }
+        }
+        if (outcomes.isEmpty()) return true;
+        review(row, String.join("，", outcomes));
+        return false;
+    }
+
+    void review(GuildRepository.WarReward row, String reason) {
+        plugin.getLogger().severe("工会战奖励待核对，禁止整行重放 " + row + " " + reason);
+        plugin.async(() -> {
+            try {
+                plugin.repo().reviewWarReward(row.warId(), row.player());
+            } catch (Exception e) {
+                plugin.getLogger().warning("登记工会战奖励核对失败 " + row + " " + e);
+            }
+        });
     }
 
     void markDone(GuildRepository.WarReward row) {
@@ -176,8 +237,9 @@ final class WarRewards {
                     continue;
                 }
                 try {
-                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), cmd);
-                    executed = true;
+                    boolean accepted = Bukkit.dispatchCommand(Bukkit.getConsoleSender(), cmd);
+                    if (!accepted) plugin.getLogger().warning("工会战指令奖励未被接受：" + cmd);
+                    executed |= accepted;
                 } catch (Throwable t) {
                     plugin.getLogger().warning("工会战指令奖励执行失败 [" + cmd + "]: " + t.getMessage());
                 }

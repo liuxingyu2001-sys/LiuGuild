@@ -168,7 +168,7 @@ public final class LiuGuild extends JavaPlugin {
         // 软依赖钩子（缺失自动降级）。对直接引用第三方类的钩子先做插件存在性判断，
         // 避免在缺少依赖时触发类初始化失败（虽然 safe() 能兜住，但会多一轮异常且无日志）。
         // Vault 是软依赖：始终构造降级实例，避免 economy() 返回 null 让所有经济调用点 NPE。
-        economy = new EconomyHook();
+        economy = new EconomyHook(this);
         pass = safe(() -> new PassHook(this));
         craftEngine = safe(CraftEngineHook::new);
         dungeon = hasPlugin("liudungeon") ? safe(() -> new DungeonHook(this)) : null;

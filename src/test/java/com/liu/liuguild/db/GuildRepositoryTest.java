@@ -240,6 +240,61 @@ class GuildRepositoryTest {
     }
 
     @Test
+    void unresolvedCheckinSurvivesRestartAndBlocksAnotherServerUntilReviewed() throws Exception {
+        Guild g = guild("daily", "Daily", "DAY");
+        GuildMember leader = new GuildMember(g.leaderUuid(), "Leader", g.id(), GuildRank.LEADER,
+                System.currentTimeMillis(), 0, 0, 0);
+        repo.insertGuildWithLeader(g, leader);
+        var first = new CheckinLedger.Attempt(UUID.randomUUID(), "one", leader.uuid(), g.id(), 42, 1.25, 2.5);
+        assertNull(new CheckinLedger(db).prepare(first));
+        db.shutdown();
+        setUp();
+        var ledger = new CheckinLedger(db);
+        var next = new CheckinLedger.Attempt(UUID.randomUUID(), "two", leader.uuid(), "other", 42, 5, 0);
+        assertEquals(first.id(), ledger.prepare(next));
+        assertNull(ledger.prepare(new CheckinLedger.Attempt(UUID.randomUUID(), "two", leader.uuid(), g.id(), 43, 5, 0)));
+        ledger.finish(first, "PREPARED", "REFUND_REVIEW");
+        assertEquals(first.id(), ledger.prepare(next));
+        ledger.finish(first, "REFUND_REVIEW", "REFUNDED");
+        assertNull(ledger.prepare(next));
+    }
+
+    @Test
+    void checkinPointsAndCoinReviewAreCommittedTogether() throws Exception {
+        Guild g = guild("daily", "Daily", "DAY");
+        GuildMember leader = new GuildMember(g.leaderUuid(), "Leader", g.id(), GuildRank.LEADER,
+                System.currentTimeMillis(), 0, 0, 0);
+        repo.insertGuildWithLeader(g, leader);
+        repo.addPoints(g.id(), 100);
+        CheckinLedger ledger = new CheckinLedger(db);
+        var a = new CheckinLedger.Attempt(UUID.randomUUID(), "server", leader.uuid(), g.id(), 42, 1.25, 2.5);
+        ledger.prepare(a);
+        assertEquals(CheckinLedger.Result.GRANTED, ledger.settle(a, 10, 90));
+        assertThrows(java.sql.SQLException.class, () -> ledger.settle(a, 10, 90));
+        ledger.finish(a, "REWARD_REVIEW", "DONE");
+        assertThrows(java.sql.SQLException.class, () -> ledger.finish(a, "PREPARED", "REFUND_REVIEW"));
+        var b = new CheckinLedger.Attempt(UUID.randomUUID(), "other", leader.uuid(), g.id(), 42, 1.25, 2.5);
+        ledger.prepare(b);
+        assertEquals(CheckinLedger.Result.ALREADY, ledger.settle(b, 10, 90));
+        ledger.finish(b, "REFUND_REVIEW", "REFUNDED");
+        assertEquals(90, repo.loadGuild(g.id()).points());
+        assertEquals(90, new PersonalFundsRepository(db).balance(leader.uuid()));
+    }
+
+    @Test
+    void checkinInsufficientOrMissingMemberDoesNotConsumeDay() throws Exception {
+        Guild g = guild("daily", "Daily", "DAY");
+        var ledger = new CheckinLedger(db);
+        var a = new CheckinLedger.Attempt(UUID.randomUUID(), "server", g.leaderUuid(), g.id(), 42, 0, 0);
+        assertEquals(CheckinLedger.Result.NOT_MEMBER, ledger.settle(a, 20, 10));
+        repo.insertGuildWithLeader(g, new GuildMember(g.leaderUuid(), "Leader", g.id(), GuildRank.LEADER,
+                System.currentTimeMillis(), 0, 0, 0));
+        assertEquals(CheckinLedger.Result.INSUFFICIENT, ledger.settle(a, 20, 10));
+        assertEquals(CheckinLedger.Result.GRANTED, ledger.settle(a, 0, 10));
+        assertEquals(10, new PersonalFundsRepository(db).balance(g.leaderUuid()));
+    }
+
+    @Test
     void purchaseSpendsPersonalFundsAndCreditsGuildPoints() throws Exception {
         Guild g = guild("seller", "Seller", "SEL");
         GuildMember leader = new GuildMember(g.leaderUuid(), "Leader", g.id(), GuildRank.LEADER,
@@ -1123,5 +1178,22 @@ class GuildRepositoryTest {
         }
         assertFalse(repo.removeMember(member, g.id(), firstJoin), "旧退会删除不能命中重入会记录");
         assertTrue(repo.loadMembers(g.id()).stream().anyMatch(m -> m.uuid().equals(member)));
+    }
+
+    @Test
+    void warReviewCannotBeRequeuedByAnotherServersShutdownOrMarkedDone() throws Exception {
+        UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+        repo.saveWarRewards(java.util.List.of(
+                new GuildRepository.WarReward("parallel", first, "g", true, "match", 10, 0, 0),
+                new GuildRepository.WarReward("parallel", second, "g", true, "match", 10, 0, 0)));
+        assertEquals(2, repo.claimWarRewardsForWar("parallel").size());
+        repo.releaseWarReward("parallel", first);
+        assertEquals(1, repo.countWarRewards("PROCESSING"));
+        repo.reviewWarReward("parallel", second);
+        repo.releaseWarReward("parallel", second);
+        repo.markWarRewardDone("parallel", second);
+        assertEquals(1, repo.countWarRewards("FAILED"));
+        assertEquals(first, repo.claimPendingWarRewards(100).getFirst().player());
+        assertTrue(repo.claimPendingWarRewards(100).isEmpty());
     }
 }

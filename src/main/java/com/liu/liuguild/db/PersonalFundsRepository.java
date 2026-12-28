@@ -35,17 +35,22 @@ public final class PersonalFundsRepository {
     public boolean grantCheckin(UUID player, long day, long amount) throws SQLException {
         if (amount < 0) return false;
         try (var c = db.source().getConnection()) {
-            ensure(c, player);
-            try (var ps = c.prepareStatement("UPDATE `" + db.t("personal_funds")
-                    + "` SET `balance`=`balance`+?,`checkin_day`=? WHERE `player_uuid`=?"
-                    + " AND `checkin_day`<? AND `balance`<=?")) {
-                ps.setLong(1, amount);
-                ps.setLong(2, day);
-                ps.setString(3, player.toString());
-                ps.setLong(4, day);
-                ps.setLong(5, Long.MAX_VALUE - amount);
-                return ps.executeUpdate() == 1;
-            }
+            return grantCheckin(c, player, day, amount);
+        }
+    }
+
+    boolean grantCheckin(Connection c, UUID player, long day, long amount) throws SQLException {
+        if (amount < 0) return false;
+        ensure(c, player);
+        try (var ps = c.prepareStatement("UPDATE `" + db.t("personal_funds")
+                + "` SET `balance`=`balance`+?,`checkin_day`=? WHERE `player_uuid`=?"
+                + " AND `checkin_day`<? AND `balance`<=?")) {
+            ps.setLong(1, amount);
+            ps.setLong(2, day);
+            ps.setString(3, player.toString());
+            ps.setLong(4, day);
+            ps.setLong(5, Long.MAX_VALUE - amount);
+            return ps.executeUpdate() == 1;
         }
     }
 
