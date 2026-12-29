@@ -10,6 +10,7 @@ public final class SeasonRepository {
     public record Event(String id, String mode, String host, String state, long until, long heartbeat) {}
     public record Entry(String event, UUID player, String guild, String source, String world,
                         double x, double y, double z, float yaw, float pitch, String state) {}
+    private static final long RETURN_GRACE_MS = java.time.Duration.ofDays(1).toMillis();
     private final Database db;
     public SeasonRepository(Database db) { this.db = db; }
     private String t(String table) { return "`" + db.t("season_" + table) + "`"; }
@@ -105,6 +106,8 @@ public final class SeasonRepository {
                     releaseReservation(e.player(), owner);
                     continue;
                 }
+                if ("REGISTERED".equals(previous.state()) && "CANCELLED".equals(blocking.state())
+                        && retireExpiredSignup(e.player(), owner)) continue;
                 throw new PlayerBusyException(blocking.id(), blocking.state());
             }
             try { insertEntry(e); return; }
@@ -185,6 +188,41 @@ public final class SeasonRepository {
         }
         return new Entry(r.getString("event_id"),player,r.getString("guild_id"),r.getString("source"),r.getString("world"),r.getDouble("x"),r.getDouble("y"),r.getDouble("z"),r.getFloat("yaw"),r.getFloat("pitch"),r.getString("state"));
     }
+    // 仅取消且未确认入场的过期报名。已入场、离场、托管、普通战返程和新近取消都继续保护。
+    private String expiredSignup(String row) {
+        return row + ".state='REGISTERED' AND EXISTS (SELECT 1 FROM " + t("events")
+                + " expired WHERE expired.id=" + row + ".event_id AND expired.state='CANCELLED'"
+                + " AND expired.heartbeat>0 AND expired.heartbeat<? AND expired.until_ms>0 AND expired.until_ms<?)"
+                + " AND NOT EXISTS (SELECT 1 FROM `" + db.t("guild_war_escrow") + "` gear WHERE gear.player_uuid=" + row + ".player)"
+                + " AND NOT EXISTS (SELECT 1 FROM `" + db.t("guild_war_origins") + "` orig WHERE orig.player_uuid=" + row + ".player)";
+    }
+
+    /** 轮询只读。下一次报名才按旧赛事与玩家精确释放，并在同一事务中复核状态。 */
+    private boolean retireExpiredSignup(UUID player, String eventId) throws SQLException {
+        long cutoff = System.currentTimeMillis() - RETURN_GRACE_MS;
+        String rows = t("entries");
+        try (var c = db.source().getConnection()) {
+            c.setAutoCommit(false);
+            try (var update = c.prepareStatement("UPDATE " + rows
+                    + " SET state='RETURNED' WHERE event_id=? AND player=? AND " + expiredSignup(rows));
+                 var release = c.prepareStatement("DELETE FROM " + t("players") + " WHERE event_id=? AND player=?")) {
+                update.setString(1, eventId);
+                update.setString(2, player.toString());
+                update.setLong(3, cutoff);
+                update.setLong(4, cutoff);
+                if (update.executeUpdate() != 1) { c.rollback(); return false; }
+                release.setString(1, eventId);
+                release.setString(2, player.toString());
+                if (release.executeUpdate() != 1) { c.rollback(); return false; }
+                c.commit();
+                return true;
+            } catch (SQLException error) {
+                c.rollback();
+                throw error;
+            } finally { c.setAutoCommit(true); }
+        }
+    }
+
     /**
      * 待返程名单：赛事已结束，或玩家已离场（{@code LEFT}，如提前淘汰/主动退出）但尚未送回出发服。
      *
@@ -196,10 +234,15 @@ public final class SeasonRepository {
         // 拆成两段可走索引的查询再 UNION 去重（LEFT 行可能同时属于已结束赛事）：
         // 1) 已结束/取消赛事里还没 RETURNED 的记录；2) 任何赛事里已离场（LEFT）的记录。
         String sql="SELECT e.* FROM " + t("entries") + " e JOIN " + t("events") + " s ON s.id=e.event_id"
-                + " WHERE s.state IN ('FINISHED','CANCELLED') AND e.state<>'RETURNED'"
+                + " WHERE s.state IN ('FINISHED','CANCELLED') AND e.state<>'RETURNED' AND NOT (" + expiredSignup("e") + ")"
                 + " UNION SELECT e.* FROM " + t("entries") + " e WHERE e.state='LEFT'";
-        try(var c=db.source().getConnection(); var p=c.prepareStatement(sql); var r=p.executeQuery()) {
-            while(r.next()) { Entry e = entry(r); if (e != null) result.add(e); }
+        long cutoff = System.currentTimeMillis() - RETURN_GRACE_MS;
+        try(var c=db.source().getConnection(); var p=c.prepareStatement(sql)) {
+            p.setLong(1,cutoff);
+            p.setLong(2,cutoff);
+            try (var r=p.executeQuery()) {
+                while(r.next()) { Entry e = entry(r); if (e != null) result.add(e); }
+            }
         }
         return result;
     }

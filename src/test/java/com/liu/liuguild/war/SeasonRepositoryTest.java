@@ -167,4 +167,64 @@ class SeasonRepositoryTest {
         repo.enter(new SeasonRepository.Entry("new",id,"g","fb","spawn",1,2,3,0,0,"REGISTERED"));
         assertNotNull(repo.entry("new",id));
     }
+
+    @Test void cancelledSignupExpiresWithoutTeleportOrBulkWrites() throws Exception {
+        cancelledCase(db, repo);
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="liuguild.localSeasonTest",matches="true")
+    void localMysqlCancellation() throws Exception {
+        var config=new DbConfig();
+        config.type="mysql";
+        config.host="127.0.0.1";
+        config.port=39842;
+        config.database="guild_season_lab";
+        config.tablePrefix="case"+Long.toString(System.nanoTime(),36);
+        var test=new Database(config,Logger.getLogger("SeasonTest"));
+        try {
+            test.init();
+            var store=new SeasonRepository(test);
+            store.init();
+            cancelledCase(test,store);
+        } finally { test.shutdown(); }
+    }
+
+    static void cancelledCase(Database db, SeasonRepository repo) throws Exception {
+        long now=System.currentTimeMillis();
+        String old=UUID.randomUUID().toString(), fresh=UUID.randomUUID().toString();
+        var plain=UUID.randomUUID();
+        var protectedPlayer=UUID.randomUUID();
+        var returning=UUID.randomUUID();
+        var admitted=UUID.randomUUID();
+        var left=UUID.randomUUID();
+        repo.create(new SeasonRepository.Event(old,"season","zy","REGISTERING",now+60000,now));
+        for(var id:List.of(plain, protectedPlayer, returning, admitted, left))
+            repo.enter(new SeasonRepository.Entry(old,id,"g","zy","world",1,2,3,0,0,"REGISTERED"));
+        repo.entryState(old,admitted,"ADMITTED");
+        repo.entryState(old,left,"LEFT");
+        repo.finish(old,List.of(),Map.of(),true);
+        assertEquals(5,repo.pendingReturns().size());
+        try(var c=db.source().getConnection(); var s=c.createStatement()) {
+            s.executeUpdate("INSERT INTO "+db.t("guild_war_escrow")+" (player_uuid,server_id,war_id) VALUES ('"+protectedPlayer+"','zy','w')");
+            s.executeUpdate("INSERT INTO "+db.t("guild_war_origins")+" (player_uuid,source_server,war_id,world) VALUES ('"+returning+"','zy','w','world')");
+            s.executeUpdate("UPDATE "+db.t("season_events")+" SET heartbeat=100,until_ms=100 WHERE id='"+old+"'");
+        }
+        var pending = repo.pendingReturns().stream().map(SeasonRepository.Entry::player).toList();
+        assertEquals(4,pending.size());
+        assertFalse(pending.contains(plain));
+        assertEquals("REGISTERED",repo.entry(old,plain).state());
+        repo.create(new SeasonRepository.Event(fresh,"season","zy","REGISTERING",now+60000,now));
+        for(var id:List.of(protectedPlayer, returning, admitted, left)) {
+            assertTrue(pending.contains(id));
+            assertThrows(SeasonRepository.PlayerBusyException.class,()->repo.enter(
+                    new SeasonRepository.Entry(fresh,id,"g","zy","world",1,2,3,0,0,"REGISTERED")));
+        }
+        repo.enter(new SeasonRepository.Entry(fresh,plain,"g","zy","world",1,2,3,0,0,"REGISTERED"));
+        assertEquals("RETURNED",repo.entry(old,plain).state());
+        assertEquals("REGISTERED",repo.entry(fresh,plain).state());
+        repo.entryState(old,plain,"LEFT");
+        assertEquals("RETURNED",repo.entry(old,plain).state());
+        assertEquals(4,repo.pendingReturns().size());
+    }
 }

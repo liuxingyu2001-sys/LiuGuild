@@ -19,6 +19,8 @@ import java.util.concurrent.CompletableFuture;
  * 未安装时返回空结果，调用方回退到插件内置的本地快照机制。</p>
  */
 public final class SparrowSyncHook {
+    private static final String SYNC_TYPE = "net.momirealms.sparrow.sync.plugin.SparrowSync";
+    private boolean warnedSession;
 
     private final Method apiMethod;
     private final Method saveMethod;
@@ -37,7 +39,7 @@ public final class SparrowSyncHook {
         try {
             Plugin sync = Bukkit.getPluginManager().getPlugin("SparrowSync");
             if (sync != null) {
-                Class<?> pluginClass = Class.forName("net.momirealms.sparrow.sync.plugin.SparrowSync");
+                Class<?> pluginClass = Class.forName(SYNC_TYPE, true, sync.getClass().getClassLoader());
                 api = pluginClass.getMethod("api");
                 Object apiObj = api.invoke(null);
                 if (apiObj != null) {
@@ -77,16 +79,38 @@ public final class SparrowSyncHook {
     /** 已安装同步插件时必须等 ACTIVE 会话，拒绝在跨服数据仍加载时托管。 */
     public boolean playerReady(UUID uuid) {
         Plugin installed = Bukkit.getPluginManager().getPlugin("SparrowSync");
-        if (installed == null || !installed.isEnabled()) return true;
+        if (installed == null) return true;
+        if (!installed.isEnabled() || uuid == null) return false;
         try {
-            Class<?> type = Class.forName("net.momirealms.sparrow.sync.plugin.SparrowSync");
-            Object instance = type.getMethod("instance").invoke(null);
-            Object manager = type.getMethod("sessionManager").invoke(instance);
-            Object session = manager.getClass().getMethod("find", UUID.class).invoke(manager, uuid);
-            return session != null && "ACTIVE".equals(String.valueOf(session.getClass().getMethod("state").invoke(session)));
-        } catch (ReflectiveOperationException e) {
+            Class<?> type = Class.forName(SYNC_TYPE, true, installed.getClass().getClassLoader());
+            return sessionReady(type.getMethod("instance").invoke(null), uuid);
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+            if (!warnedSession) {
+                warnedSession = true;
+                Bukkit.getLogger().warning("[LiuGuild] 无法读取 SparrowSync 玩家会话，已暂停装备托管与返程：" + e);
+            }
             return false;
         }
+    }
+
+    /** 新接口存在但会话未就绪时必须继续等待，不能用旧接口绕过同步。 */
+    static boolean sessionReady(Object instance, UUID uuid) throws ReflectiveOperationException {
+        if (instance == null) return false;
+        Method managerMethod;
+        boolean legacy = false;
+        try {
+            managerMethod = instance.getClass().getMethod("playerManager");
+        } catch (NoSuchMethodException older) {
+            managerMethod = instance.getClass().getMethod("sessionManager");
+            legacy = true;
+        }
+        Object manager = managerMethod.invoke(instance);
+        if (manager == null) return false;
+        Object session = manager.getClass().getMethod("find", UUID.class).invoke(manager, uuid);
+        if (session == null) return false;
+        return legacy
+                ? "ACTIVE".equals(String.valueOf(session.getClass().getMethod("state").invoke(session)))
+                : Boolean.TRUE.equals(session.getClass().getMethod("isActive").invoke(session));
     }
 
     public boolean available() {
