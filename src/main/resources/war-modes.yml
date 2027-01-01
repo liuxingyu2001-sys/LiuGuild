@@ -66,11 +66,11 @@ modes:
       # Vault 个人金币（发给每位参赛者）
       win-player-money: 500.0
       lose-player-money: 100.0
-      # 工会资金（点数，发给工会）；匹配战已下调，避免刷分
-      win-guild-funds: 800
-      lose-guild-funds: 100
+      # 工会资金（点数，发给工会）；胜场可支付一周仓租和一小时矿工祝福
+      win-guild-funds: 3000
+      lose-guild-funds: 600
       # 每个工会每天通过工会战最多获得的工会资金（0 = 不限）
-      daily-guild-funds-cap: 2000
+      daily-guild-funds-cap: 12000
       win-pass-xp: 500
       lose-pass-xp: 100
       pass-id: ""
@@ -131,11 +131,21 @@ modes:
       melee: true
       # 排名奖励：工会公共资金。同名次同奖励；未配置名次不发资金。
       rank-rewards:
-        '1': 5000
-        '2': 3000
-        '3': 1000
+        '1': 30000
+        '2': 18000
+        '3': 10000
+      # 每位实际参赛者返程后，由所在服控制台按顺序执行。清空对应列表可关闭该名次奖励。
+      rank-commands:
+        '1':
+          - "lp user {player} permission set customcrops.giant_harvest.use true"
+          - "ce item give {player} customcrops:giant_harvest_shears 1"
+          - "ce item give {player} jiu:core 1"
+        '2':
+          - "ce item give {player} jiu:core 1"
+        '3':
+          - "ce item give {player} jiu:jiu 3"
       # 报名汇总窗口（秒）：到点后等待各子服写入在线名单
-      registration-seconds: 15
+      registration-seconds: 30
 
   # ----------------------------------------------------------
   #  示例：另一个自定义模式（复制上段即可新增）

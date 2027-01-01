@@ -18,6 +18,91 @@ class SeasonRepositoryTest {
         repo=new SeasonRepository(db); repo.init(); guilds=new GuildRepository(db);
     }
     @AfterEach void close() { db.shutdown(); }
+    @Test void commandPrizesWaitForReturnAndOnlyOneServerCanClaim() throws Exception {
+        UUID player = UUID.randomUUID();
+        UUID teammate = UUID.randomUUID();
+        SeasonBattle battle = new SeasonBattle();
+        battle.register("g", List.of(player, teammate), 1);
+        battle.register("other", List.of(UUID.randomUUID()), 1);
+        battle.start(1, 10000);
+        battle.eliminate(player, 2);
+        var ranks = List.of(new SeasonBattle.Standing("g",1,10,0,1));
+        var commands = battle.commandRewards(ranks, Map.of(1,List.of("first","second")));
+        assertEquals(Map.of(player,"first\nsecond",teammate,"first\nsecond"), commands);
+        repo.create(event("one"));
+        repo.enter(new SeasonRepository.Entry("one",player,"g","fb","lobby",1,2,3,45,6,"ADMITTED"));
+        assertTrue(repo.finish("one",ranks,Map.of(),false,commands));
+        assertTrue(repo.readyPrizes(List.of(player)).isEmpty());
+        repo.entryState("one",player,"RETURNED");
+        var other = new SeasonRepository(db);
+        var prize = other.readyPrizes(List.of(player)).getFirst();
+        assertEquals("first\nsecond",prize.commands());
+        var first = repo.claim(prize);
+        assertNotNull(first);
+        assertNull(other.claim(prize));
+        assertTrue(repo.release(first));
+        var second = other.claim(prize);
+        assertNotNull(second);
+        assertFalse(repo.release(first), "迟到的退回不能覆盖第二次认领");
+        assertFalse(repo.complete(first, List.of()));
+        assertTrue(other.complete(second, List.of()));
+        assertFalse(repo.finish("one",ranks,Map.of(),false,commands));
+        assertTrue(repo.readyPrizes(List.of(player)).isEmpty());
+        repo.create(event("two"));
+        assertTrue(repo.finish("two",ranks,Map.of(),true,commands));
+        assertFalse(repo.finish("two",ranks,Map.of(),false,commands));
+        assertEquals(0, commandRows("two"));
+    }
+    private int commandRows(String event) throws Exception {
+        try (var c = db.source().getConnection();
+             var ps = c.prepareStatement("SELECT COUNT(*) FROM " + db.t("season_commands") + " WHERE event_id=?")) {
+            ps.setString(1, event);
+            try (var rs = ps.executeQuery()) { assertTrue(rs.next()); return rs.getInt(1); }
+        }
+    }
+
+    @Test void claimsRecheckEscrowAndRaceAcrossServers() throws Exception {
+        UUID id = UUID.randomUUID();
+        repo.create(event("one"));
+        repo.enter(new SeasonRepository.Entry("one", id, "g", "99", "lobby", 0, 1, 0, 0, 0, "ADMITTED"));
+        repo.entryState("one", id, "RETURNED");
+        repo.finish("one", List.of(new SeasonBattle.Standing("g",1,2,1,0)), Map.of(), false, Map.of(id,"test {player}"));
+        var prize = repo.readyPrizes(List.of(id)).getFirst();
+        // 用独立连接模拟另一子服，不能占着 SQLite 池里唯一的连接再调用本地仓储。
+        try (var c = java.sql.DriverManager.getConnection(db.config().jdbcUrl()); var s = c.createStatement()) {
+            s.executeUpdate("INSERT INTO " + db.t("guild_war_escrow")
+                    + " (player_uuid,server_id,war_id) VALUES ('" + id + "','zy','new')");
+            assertTrue(repo.readyPrizes(List.of(id)).isEmpty());
+            assertNull(repo.claim(prize));
+            s.executeUpdate("DELETE FROM " + db.t("guild_war_escrow") + " WHERE player_uuid='" + id + "'");
+            s.executeUpdate("INSERT INTO " + db.t("guild_war_origins")
+                    + " (player_uuid,source_server,war_id,world) VALUES ('" + id + "','99','new','world')");
+            assertNull(repo.claim(prize));
+            s.executeUpdate("DELETE FROM " + db.t("guild_war_origins") + " WHERE player_uuid='" + id + "'");
+        }
+        repo.create(event("two"));
+        repo.enter(new SeasonRepository.Entry("two", id, "g", "99", "lobby", 0, 1, 0, 0, 0, "REGISTERED"));
+        assertNull(repo.claim(prize));
+        repo.entryState("two", id, "RETURNED");
+        var gate = new java.util.concurrent.CyclicBarrier(2);
+        var remoteDb = new Database(db.config(), Logger.getLogger("RemoteSeasonTest"));
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            remoteDb.init();
+            var remote = new SeasonRepository(remoteDb);
+            remote.init();
+            var tasks = List.of(repo, remote).stream().<java.util.concurrent.Callable<SeasonRepository.Claim>>map(store -> () -> {
+                gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return store.claim(prize);
+            }).toList();
+            int claims = 0;
+            for (var result : pool.invokeAll(tasks)) if (result.get() != null) claims++;
+            assertEquals(1, claims);
+        } finally {
+            remoteDb.shutdown();
+        }
+        assertEquals(1, commandRows("one"), "未确认执行结果时保留记录");
+        assertTrue(new SeasonRepository(db).readyPrizes(List.of(id)).isEmpty());
+    }
     private SeasonRepository.Event event(String id) { return new SeasonRepository.Event(id,"season","zy","REGISTERING",Long.MAX_VALUE,100); }
     @Test void hostCannotBeDoubleBookedAndCancellationReleasesIt() throws Exception {
         assertTrue(repo.create(event("one")));
@@ -122,7 +207,9 @@ class SeasonRepositoryTest {
     @Test void failedRewardWriteRollsBackWholeSettlement() throws Exception {
         repo.create(event("one"));
         var duplicate=List.of(new SeasonBattle.Standing("g",1,2,0,1),new SeasonBattle.Standing("g",1,2,0,1));
-        assertThrows(java.sql.SQLException.class, () -> repo.finish("one",duplicate,Map.of(1,1L),false));
+        assertThrows(java.sql.SQLException.class, () -> repo.finish("one",duplicate,Map.of(1,1L),false,
+                Map.of(UUID.randomUUID(),"reward")));
+        assertEquals(0, commandRows("one"));
         assertEquals("REGISTERING",repo.event("one").state());
         assertThrows(java.sql.SQLException.class, () -> repo.create(event("blocked")));
         repo.finish("one",List.of(new SeasonBattle.Standing("g",1,2,0,1)),Map.of(),false);
@@ -148,6 +235,22 @@ class SeasonRepositoryTest {
         assertEquals("FINISHED",repo.event("one").state());
         repo.state("one","RUNNING",500);
         assertEquals("FINISHED",repo.event("one").state());
+    }
+
+    @Test void seasonFundsAreIndependentOfTheSharedMatchLimit() throws Exception {
+        var mode = new com.liu.liuguild.config.WarMode();
+        Guild guild = new Guild("g","Team","TAG",UUID.randomUUID(),"Leader","","",false,1,1,0,1,0,0,0,"test",1,"default");
+        guilds.insertGuild(guild);
+        long day = 100;
+        assertEquals(600, guilds.grantDailyCapped("g", mode.loseGuildFunds, day, mode.dailyGuildFundsCap, true));
+        for (int i = 0; i < 3; i++) {
+            assertEquals(3000, guilds.grantDailyCapped("g", mode.winGuildFunds, day, mode.dailyGuildFundsCap, true));
+        }
+        assertEquals(2400, guilds.grantDailyCapped("g", mode.winGuildFunds, day, mode.dailyGuildFundsCap, true));
+        repo.create(event("one"));
+        repo.finish("one", List.of(new SeasonBattle.Standing("g", 1, 10, 0, 1)), mode.rankRewards, false);
+        assertEquals(0, guilds.grantDailyCapped("g", mode.winGuildFunds, day, mode.dailyGuildFundsCap, true));
+        assertEquals(42000, guilds.loadGuild("g").points());
     }
 
     @Test void delayedRegistrationCannotReserveOrReturnPlayersAfterWindow() throws Exception {

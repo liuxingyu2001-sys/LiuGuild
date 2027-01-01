@@ -34,8 +34,8 @@ class WarRewardDeliveryTest {
     }
 
     @Test void shutdownReleasesOnlyLocalUnstartedRows() {
-        var local = new WarRewardQueue();
-        var remote = new WarRewardQueue();
+        var local = new WarRewardQueue<GuildRepository.WarReward>();
+        var remote = new WarRewardQueue<GuildRepository.WarReward>();
         var second = new GuildRepository.WarReward("war", UUID.randomUUID(), "g", false, "mode", 5, 0, 0);
         assertTrue(local.track(List.of(row, second)));
         assertTrue(remote.track(List.of(second)));

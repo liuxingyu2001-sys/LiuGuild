@@ -20,6 +20,18 @@ public final class SeasonBattle {
 
     public Phase phase() { return phase; }
 
+    /** 按开赛名单分配个人奖励，保留已经淘汰或离线的队员。 */
+    public Map<UUID, String> commandRewards(List<Standing> ranks, Map<Integer, List<String>> commands) {
+        Map<UUID, String> result = new LinkedHashMap<>();
+        for (Standing row : ranks) {
+            List<String> lines = commands.get(row.rank());
+            if (lines == null || lines.isEmpty()) continue;
+            String batch = String.join("\n", lines);
+            for (UUID player : teams.get(row.guildId()).lives.keySet()) result.put(player, batch);
+        }
+        return Map.copyOf(result);
+    }
+
     public void register(String guildId, Collection<UUID> players, int lives) {
         if (phase != Phase.PREPARING) throw new IllegalStateException("赛事已开始");
         if (guildId == null || guildId.isBlank() || teams.containsKey(guildId)

@@ -104,7 +104,7 @@ heartbeat-seconds: 5
 
 ## war-modes.yml
 
-各模式的独立配置，未写的项继承 `war.defaults` 以及 `war.yml` 中的同名模式覆盖。详见 [war.md](war.md)。
+各模式的独立配置，未写的项继承 `war.defaults` 以及 `war.yml` 中的同名模式覆盖。匹配奖励配置在 `rewards`，混战按名次分别读取 `season.rank-rewards`（公共资金）和 `season.rank-commands`（参赛者个人命令）。详见 [工会战](war.md) 与 [赛季发奖](season-melee.md#排名奖励)。
 
 ## arena.yml
 

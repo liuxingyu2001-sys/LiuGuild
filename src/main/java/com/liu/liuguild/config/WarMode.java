@@ -84,10 +84,10 @@ public final class WarMode {
     // ---- 奖励：个人金币、工会资金、通行证经验、胜方称号 ----
     public double winPlayerMoney = 500.0;
     public double losePlayerMoney = 100.0;
-    public long winGuildFunds = 5000L;
-    public long loseGuildFunds = 1000L;
-    /** 该模式每个工会每天最多能通过工会战获得的工会资金（0 = 不限）。 */
-    public long dailyGuildFundsCap = 0L;
+    public long winGuildFunds = 3000L;
+    public long loseGuildFunds = 600L;
+    /** 按工会共享每日计数，按当前模式配置限额（0 = 不限）。 */
+    public long dailyGuildFundsCap = 12000L;
     public int winPassXp = 500;
     public int losePassXp = 100;
     public String passId = "";
@@ -149,7 +149,7 @@ public final class WarMode {
     /** 到点后开放报名/匹配的窗口时长（分钟）。 */
     public int seasonWindowMinutes = 10;
     /** 混战报名汇总窗口（秒）；到点后等待各子服写入名单。 */
-    public int seasonRegistrationSeconds = 15;
+    public int seasonRegistrationSeconds = 30;
     /** 到点是否自动把符合条件的工会加入匹配队列。 */
     public boolean autoEnqueue = false;
     /** 赛季期间额外奖励点数倍率（1.0 = 不变）。 */
@@ -158,9 +158,11 @@ public final class WarMode {
     // ---- 多工会混战 ----
     /** 是否使用多工会混战（按排名结算），而不是两两匹配。 */
     public boolean melee = false;
+    /** 混战个人奖励，按名次配置控制台命令。 */
+    public Map<Integer, List<String>> rankCommands = new LinkedHashMap<>();
     /** 混战按名次发放的工会公共资金；显式配置会整体替换默认前三名。 */
     public Map<Integer, Long> rankRewards = new LinkedHashMap<>(Map.of(
-            1, 5000L, 2, 3000L, 3, 1000L));
+            1, 30000L, 2, 18000L, 3, 10000L));
 
     /**
      * 读取 {@code rewards.extra}：一个奖励对象列表，每项 = 名称 + 作用范围 + 指令列表。
@@ -308,6 +310,24 @@ public final class WarMode {
             }
             m.rankRewards = ranks;
         }
+        ConfigurationSection commands = sec.getConfigurationSection("season.rank-commands");
+        if (commands != null) {
+            m.rankCommands.clear();
+            for (String rank : commands.getKeys(false)) {
+                try {
+                    int place = Integer.parseInt(rank.trim());
+                    List<String> lines = new ArrayList<>();
+                    for (String line : commands.getStringList(rank)) {
+                        if (!line.contains("\n") && !line.contains("\r") && !line.trim().equals("/")) {
+                            addCommand(lines, line);
+                        }
+                    }
+                    if (place > 0 && !lines.isEmpty()) m.rankCommands.put(place, List.copyOf(lines));
+                } catch (NumberFormatException ignored) {
+                    // 单个名次错误不影响其余奖励
+                }
+            }
+        }
         return m;
     }
 
@@ -363,6 +383,7 @@ public final class WarMode {
         c.seasonPointsMultiplier = seasonPointsMultiplier;
         c.melee = melee;
         c.rankRewards = new LinkedHashMap<>(rankRewards);
+        c.rankCommands = new LinkedHashMap<>(rankCommands);
         return c;
     }
 

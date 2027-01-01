@@ -119,7 +119,8 @@ class WarRewardTest {
         assertEquals(100, m.loseGuildFunds);
         assertEquals(2000, m.dailyGuildFundsCap);
         assertEquals(2000, m.copy().dailyGuildFundsCap, "copy 必须带上每日上限");
-        assertEquals(0, new WarMode().dailyGuildFundsCap, "默认不限");
+        assertEquals(12000, new WarMode().dailyGuildFundsCap, "与默认配置一致");
+        assertEquals(0, parse("rewards: {daily-guild-funds-cap: 0}").dailyGuildFundsCap, "显式 0 不限");
         // 负值归零（= 不限），不会变成负数
         assertEquals(0, parse("rewards: {daily-guild-funds-cap: -5}").dailyGuildFundsCap);
     }

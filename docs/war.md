@@ -14,7 +14,7 @@
 
 ## 管理员开启赛事
 
-`/guildadmin war start season` 开启同一场多工会混战，不进入两两匹配队列。各子服汇总在线名单，按工会等级、最低人数和队伍上限筛选。击杀加分，同分按死亡次数升序排名；时间到或只剩一个存活工会结束，按名次发公共工会资金奖励。完整配置、跨服返程和验证边界见 [多工会赛季混战](season-melee.md)。
+`/guildadmin war start season` 开启多工会混战。各子服汇总在线名单，按工会等级、最低人数和队伍上限筛选。击杀加分，同分按死亡次数升序排名。时间到或只剩一个存活工会时结束，按名次发公共工会资金和参赛者个人奖励。配置与跨服返程见 [多工会赛季混战](season-melee.md)。
 
 ## 匹配工会战：2～N 公会与确认入场
 
@@ -35,7 +35,7 @@
 ```yaml
 war:
   match-gather-seconds: 10
-  match-accept-seconds: 10
+  match-accept-seconds: 15
 ```
 
 拒绝后也可以使用 `/guild war reject`。
@@ -52,11 +52,12 @@ war:
   queue-interval-seconds: 2
   match-timeout-seconds: 180
   match-gather-seconds: 10
-  match-accept-seconds: 10
+  match-accept-seconds: 15
   default-mode: match
   broadcast-queue: true
   bossbar: true
   settle-batch-per-tick: 8
+  fast-start-min-prepare-seconds: 3
   defaults:
     fair-equipment: true
     fair-health: true
@@ -77,8 +78,9 @@ war:
     rewards:
       win-player-money: 500.0
       lose-player-money: 100.0
-      win-guild-funds: 5000
-      lose-guild-funds: 1000
+      win-guild-funds: 3000
+      lose-guild-funds: 600
+      daily-guild-funds-cap: 12000
       win-pass-xp: 500
       lose-pass-xp: 100
       pass-id: ""
@@ -116,8 +118,9 @@ modes:
     rewards:
       win-player-money: 500.0
       lose-player-money: 100.0
-      win-guild-funds: 5000
-      lose-guild-funds: 1000
+      win-guild-funds: 3000
+      lose-guild-funds: 600
+      daily-guild-funds-cap: 12000
       win-pass-xp: 500
       lose-pass-xp: 100
       pass-id: ""
@@ -203,9 +206,9 @@ war:
 
 ### 每日上限（防刷）
 
-- `daily-guild-funds-cap` 按**工会 + 自然日**统计，默认由 `war.defaults` 提供、模式可单独覆盖；匹配战默认 `2000`。混战排名奖励走独立事务，不读取该上限。
+- `daily-guild-funds-cap` 按**工会 + 自然日**统计，匹配战默认 `12000`。标准匹配与自带装备模式共用当日已发金额。每场按该模式的上限计算剩余额度，建议两种模式使用相同上限。赛季混战资金单独结算。
 - 实际上限判定在**数据库内原子完成**（读当日已发额 → 算本次可发额 → 乐观锁写入），多台子服同时结算也不会超发；已达上限时结算消息显示「已达今日上限」，不再发放工会资金（个人金币/经验/称号不受影响）。
-- 匹配战默认奖励已从 `5000/1000` 下调为 `800/100`，配合每日上限避免反复匹配刷工会资金。
+- 匹配战每个工会胜场获得 3000，负场或平局获得 600，四胜达到日上限。按默认价格，一胜可支付 7 天仓租（1400）和 1 小时矿工祝福（1500），一负可支付 3 天仓租。玩家确认窗口为 15 秒，快速开战至少准备 3 秒。
 
 平局双方按参与奖励结算，不发胜利称号。`season.points-multiplier` 只对按时间表开启的非混战赛事生效，作用于金币、工会资金和通行证经验；混战使用 `season.rank-rewards`，不受该倍率影响。
 

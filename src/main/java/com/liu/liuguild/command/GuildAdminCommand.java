@@ -529,10 +529,7 @@ public final class GuildAdminCommand implements CommandExecutor, TabCompleter {
                     sender.sendMessage(cn("&7计分: &f击杀" + m.scoreKill + " 死亡" + m.scoreDeath));
                     sender.sendMessage(cn("&7生命: &f每人 " + m.livesPerPlayer + " 次 &7人数均衡=" + m.balanceTeamLives
                             + " &7复活等待=" + m.respawnDelaySeconds + " 秒"));
-                    sender.sendMessage(cn("&7奖励: &f胜个人金币 " + m.winPlayerMoney + " / 工会资金 " + m.winGuildFunds
-                            + " / 通行证经验 " + m.winPassXp + " &7负个人金币 " + m.losePlayerMoney
-                            + " / 工会资金 " + m.loseGuildFunds + " / 通行证经验 " + m.losePassXp
-                            + " &7胜方称号ID " + m.winTitleId));
+                    for (String line : modeRewards(m)) sender.sendMessage(cn(line));
                     sender.sendMessage(cn("&7时间表: &f" + (m.schedule.isEmpty() ? "无" : m.schedule)));
                 }
             }
@@ -547,6 +544,25 @@ public final class GuildAdminCommand implements CommandExecutor, TabCompleter {
             }
             default -> plugin.messages().sendRaw(sender, "mode-usage");
         }
+    }
+
+    static List<String> modeRewards(WarMode mode) {
+        if (!mode.melee) {
+            return List.of("&7奖励: &f胜个人金币 " + mode.winPlayerMoney + " / 工会资金 " + mode.winGuildFunds
+                            + " / 通行证经验 " + mode.winPassXp + " &7负个人金币 " + mode.losePlayerMoney
+                            + " / 工会资金 " + mode.loseGuildFunds + " / 通行证经验 " + mode.losePassXp
+                            + " &7胜方称号ID " + mode.winTitleId,
+                    "&7每工会每日资金上限: &f" + (mode.dailyGuildFundsCap == 0 ? "不限" : mode.dailyGuildFundsCap));
+        }
+        List<String> lines = new ArrayList<>();
+        lines.add("&7报名汇总: &f" + mode.seasonRegistrationSeconds + " 秒 &7排名奖励不计入匹配日上限");
+        var ranks = new java.util.TreeSet<>(mode.rankRewards.keySet());
+        ranks.addAll(mode.rankCommands.keySet());
+        for (int rank : ranks) {
+            lines.add("&6#" + rank + " &7工会资金 &f" + mode.rankRewards.getOrDefault(rank, 0L)
+                    + " &7每位参赛者奖励命令 &f" + mode.rankCommands.getOrDefault(rank, List.of()).size() + " 条");
+        }
+        return lines;
     }
 
     private void war(CommandSender sender, String[] args) {

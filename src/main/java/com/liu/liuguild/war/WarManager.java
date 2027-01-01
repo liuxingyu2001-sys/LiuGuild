@@ -194,7 +194,7 @@ public final class WarManager implements GuildModule {
     private volatile long lastBroadcastSecond = -1;
     private volatile boolean settling;
     /** 结算阶段分帧发放的奖励任务队列（避免一次性在主线程阻塞）。 */
-    private final WarRewardQueue queuedRewards = new WarRewardQueue();
+    private final WarRewardQueue<com.liu.liuguild.db.GuildRepository.WarReward> queuedRewards = new WarRewardQueue<>();
     private final java.util.Deque<Runnable> settleQueue = new java.util.concurrent.ConcurrentLinkedDeque<>();
     /** 跨服参赛者的出发地（赛后返程）；崩溃后可由 guild_war_origins 恢复。 */
     private final Map<UUID, WarOrigin> originOf = new ConcurrentHashMap<>();

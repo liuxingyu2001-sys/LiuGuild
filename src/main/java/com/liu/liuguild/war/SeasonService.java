@@ -17,6 +17,7 @@ import java.util.*;
 public final class SeasonService implements GuildModule, Listener {
     private final LiuGuild plugin;
     private final SeasonRepository repo;
+    private final SeasonPrizeDelivery prizeDelivery;
     private final java.util.concurrent.ExecutorService io = java.util.concurrent.Executors.newSingleThreadExecutor();
     private final Set<String> seen = new HashSet<>();
     /** 报名窗口内待写入的本地报名（赛事 → 玩家 → 报名记录）：被旧赛事返程占用的玩家留到下个 tick 重试。 */
@@ -49,7 +50,6 @@ public final class SeasonService implements GuildModule, Listener {
     private long lastPollAt;
     /** 上次续期「承办服忙碌」标记的时间。 */
     private long lastHostLeaseAt;
-    private Map<Integer,Long> rewards = Map.of();
     /** 返程等待期临时无敌的兜底记录（UUID → 到期时间 + 施加时所在世界）；任何返程失败都不能让玩家永久无敌。 */
     private final Map<UUID, ReturnProtection> returnProtections = new HashMap<>();
     /** 临时无敌最长等待时间：超过后强制解除并告警，避免无敌标记被写进玩家存档。 */
@@ -57,7 +57,11 @@ public final class SeasonService implements GuildModule, Listener {
     /** {@code world} 是施加保护时玩家所在世界：超时后若人还停在该世界，先送出战场再解除无敌。 */
     private record ReturnProtection(long until, String world) {}
 
-    public SeasonService(LiuGuild plugin) { this.plugin=plugin; repo=new SeasonRepository(plugin.db()); }
+    public SeasonService(LiuGuild plugin) {
+        this.plugin = plugin;
+        repo = new SeasonRepository(plugin.db());
+        prizeDelivery = new SeasonPrizeDelivery(plugin, repo, io);
+    }
     public String id() { return "season-battle"; }
     public int order() { return 62; }
     public void enable(LiuGuild plugin) throws Exception {
@@ -215,6 +219,7 @@ public final class SeasonService implements GuildModule, Listener {
         // 报名窗口内有待重试的报名时保持 1 秒轮询，旧赛事返程一完成就能尽快补报名。
         long pollInterval = current == null && pendingRegistrations.isEmpty() ? 5000L : 1000L;
         long nowMs = System.currentTimeMillis();
+        prizeDelivery.tick(nowMs);
         // 返程等待期的临时无敌必须有兜底期限：返程失败/跨服传送不可用时也不能一直无敌。
         sweepInvulnerability(nowMs);
         // 公平血量每秒兜底：称号/属性插件可能在切世界、复活后重新把“生命上限 +N”加回来。
@@ -315,8 +320,6 @@ public final class SeasonService implements GuildModule, Listener {
                     worldLoading=false; world=created;
                     if(created==null) finish(true);
                 });
-                try { rewards=readRewards(event.mode()); }
-                catch(Exception error) { plugin.getLogger().warning("赛季奖励配置错误: "+error.getMessage()); finish(true); return; }
             } else if(current==null) {
                 // 承办服重启后不重新发套装或重复结算，取消残留赛事并驱动持久化返程。
                 cancelAsync(event.id()); return;
@@ -361,10 +364,6 @@ public final class SeasonService implements GuildModule, Listener {
                 }
             }
         }
-    }
-    private Map<Integer,Long> readRewards(String key) {
-        WarMode selected=plugin.settings().war.modes.get(key);
-        return selected==null ? Map.of() : selected.rankRewards;
     }
     private void registerLocal(SeasonRepository.Event event) {
         WarMode selected=plugin.settings().war.modes.get(event.mode());
@@ -625,7 +624,10 @@ public final class SeasonService implements GuildModule, Listener {
         participants.keySet().forEach(id -> protectUntilReturn(Bukkit.getPlayer(id)));
         String id=current.id();
         List<SeasonBattle.Standing> ranks=battle==null?List.of():battle.standings();
-        Map<Integer,Long> prizes=rewards;
+        // 两类奖励使用同一场赛事的配置快照，重载不会改变正在进行的比赛。
+        Map<Integer,Long> prizes = mode == null ? Map.of() : Map.copyOf(mode.rankRewards);
+        Map<UUID, String> commands = cancelled || battle == null || mode == null
+                ? Map.of() : battle.commandRewards(ranks, mode.rankCommands);
         ArenaDef.AfterWar after=arena==null?null:arena.afterWar;
         String host=current.host(); String arenaWorld=world==null?"":world.getName();
         String modeName=mode==null?"season":mode.display;
@@ -637,20 +639,20 @@ public final class SeasonService implements GuildModule, Listener {
                             after.endSpawnWorld.isBlank()?arenaWorld:after.endSpawnWorld,
                             new SeasonRepository.ArenaDestination(point.x(),point.y(),point.z(),point.yaw(),point.pitch()));
                 }
-                repo.finish(id,ranks,prizes,cancelled);
+                boolean committed = repo.finish(id,ranks,prizes,cancelled,commands);
                 if(!running) return;
                 plugin.sync(() -> {
                     if(current==null || !current.id().equals(id)) return;
                     ArenaDef closingArena=arena;
                     World closingWorld=world;
-                    // 含已被提前淘汰/自动返程中的成员：结算播报与关世界等待都不能只看当前 participants。
+                    // 只有写入终态的承办服可以播报奖励，避免跨服取消后仍宣告发奖。
                     Set<UUID> closingPlayers=new HashSet<>(participants.keySet());
-                    if(!cancelled) for(var row:ranks) {
+                    if(committed && !cancelled) for(var row:ranks) {
                         announceTo(closingPlayers, "§6[赛季结算] #"+row.rank()+" "+guildName(row.guildId())+"："+row.points()+"分，死亡"+row.deaths()+"次，公共资金奖励"+prizes.getOrDefault(row.rank(),0L));
                         plugin.guilds().reloadGuild(row.guildId());
                         plugin.broadcastGuildChange(row.guildId());
                     }
-                    else announceTo(closingPlayers, "§e[工会赛季] 赛事取消（人数不足、场地不可用或管理员停止），不发放排名奖励。");
+                    else if(cancelled) announceTo(closingPlayers, "§e[工会赛季] 赛事取消（人数不足、场地不可用或管理员停止），不发放排名奖励。");
                     for(var entry:new ArrayList<>(participants.values())) {
                         Player p=Bukkit.getPlayer(entry.player());
                         if(p!=null && !p.isDead()) {
@@ -664,7 +666,7 @@ public final class SeasonService implements GuildModule, Listener {
                         }
                     }
                     if(bar!=null) { bar.removeAll(); bar=null; }
-                    if(!cancelled && plugin.webhook()!=null) {
+                    if(committed && !cancelled && plugin.webhook()!=null) {
                         java.util.List<String> lines=new java.util.ArrayList<>();
                         for(var row:ranks) lines.add("#"+row.rank()+" "+guildName(row.guildId())+"："+row.points()+"分");
                         plugin.webhook().seasonResult(modeName, host, lines);
@@ -690,7 +692,14 @@ public final class SeasonService implements GuildModule, Listener {
                     // 也给“等世界清空后再销毁”留出更大的时间余量。
                     lastPollAt = 0;
                 });
-            } catch(Exception e) { failure(e); plugin.sync(() -> { finishing=false; if(running) plugin.syncDelayed(() -> finish(cancelled),100); }); }
+            } catch(Exception e) {
+                failure(e);
+                plugin.syncDelayed(() -> {
+                    if (!running || current == null || !current.id().equals(id)) return;
+                    finishing = false;
+                    finish(cancelled);
+                }, 100);
+            }
         });
     }
     private void cancelAsync(String id) { submit(() -> { try { repo.finish(id,List.of(),Map.of(),true); } catch(Exception e) { failure(e); } }); }
@@ -1039,6 +1048,7 @@ public final class SeasonService implements GuildModule, Listener {
         returnProtections.clear();
         if(bar!=null) bar.removeAll();
         if(current!=null) plugin.war().closeSeasonWorld(arena);
+        prizeDelivery.close();
         io.shutdown();
         try { if(!io.awaitTermination(10,java.util.concurrent.TimeUnit.SECONDS)) plugin.getLogger().warning("赛季IO队列关闭超时，保留数据库恢复记录"); }
         catch(InterruptedException e) { Thread.currentThread().interrupt(); }

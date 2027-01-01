@@ -23,7 +23,7 @@ public final class WarSettings {
     /** 第 2 个公会入队后的招募窗口（秒）。 */
     public int matchGatherSeconds = 10;
     /** 锁定后的接受/拒绝窗口（秒）。 */
-    public int matchAcceptSeconds = 10;
+    public int matchAcceptSeconds = 15;
     /** 默认模式（未指定模式时使用）。 */
     public String defaultMode = "match";
     /** 有玩家点击参与匹配时是否全服广播（模式可单独覆盖）。 */
@@ -39,7 +39,7 @@ public final class WarSettings {
     /** 双方都有人就绪后提前开战，不等完整的准备倒计时。 */
     public boolean fastStart = true;
     /** 提前开战的最短准备时间（秒），避免刚传送就开打。 */
-    public int fastStartMinPrepareSeconds = 1;
+    public int fastStartMinPrepareSeconds = 3;
     /** 提前开战后仍允许迟到玩家入场的宽限（秒）。 */
     public int fastStartJoinGraceSeconds = 10;
 

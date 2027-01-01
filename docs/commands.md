@@ -100,7 +100,7 @@
 | `/guildadmin kit delete <key>` | 删除套装 |
 | `/guildadmin kit info <key>` | 套装详情 |
 | `/guildadmin mode list` | 工会战模式列表 |
-| `/guildadmin mode info <模式>` | 模式详情 |
+| `/guildadmin mode info <模式>` | 匹配模式显示胜负奖励及工会资金日上限，赛季混战显示报名时长、各名次资金及个人奖励命令数 |
 | `/guildadmin mode start <模式>` | **强制开启赛季模式**（公告 + 可选自动入队） |
 | `/guildadmin war list` | 进行中的工会战与队列 |
 | `/guildadmin war <warId>` | 单场工会战详情 |

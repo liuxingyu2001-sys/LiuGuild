@@ -21,6 +21,10 @@ public final class SeasonRepository {
             s.executeUpdate("CREATE TABLE IF NOT EXISTS " + t("entries") + " (event_id VARCHAR(36) NOT NULL, player VARCHAR(36) NOT NULL, guild_id VARCHAR(64) NOT NULL, source VARCHAR(64) NOT NULL, world VARCHAR(128) NOT NULL, x DOUBLE NOT NULL, y DOUBLE NOT NULL, z DOUBLE NOT NULL, yaw FLOAT NOT NULL, pitch FLOAT NOT NULL, state VARCHAR(16) NOT NULL, PRIMARY KEY(event_id,player))");
             s.executeUpdate("CREATE TABLE IF NOT EXISTS " + t("players") + " (player VARCHAR(36) PRIMARY KEY, event_id VARCHAR(36) NOT NULL)");
             s.executeUpdate("CREATE TABLE IF NOT EXISTS " + t("results") + " (event_id VARCHAR(36) NOT NULL, guild_id VARCHAR(64) NOT NULL, place_no INT NOT NULL, points BIGINT NOT NULL, deaths INT NOT NULL, reward BIGINT NOT NULL, PRIMARY KEY(event_id,guild_id))");
+            s.executeUpdate("CREATE TABLE IF NOT EXISTS " + t("commands")
+                    + " (event_id VARCHAR(36) NOT NULL, player VARCHAR(36) NOT NULL, batch_text TEXT NOT NULL,"
+                    + " state VARCHAR(16) NOT NULL DEFAULT 'PENDING', claim_id VARCHAR(36), claimed_at BIGINT,"
+                    + " failed_lines TEXT, PRIMARY KEY(player,event_id))");
             // 轮询按状态过滤、返程按 (event,state) 过滤：补索引避免全表扫描。
             try { s.executeUpdate("CREATE INDEX IF NOT EXISTS idx_season_events_state ON " + t("events") + " (state)"); }
             catch (SQLException ignored) { }
@@ -283,15 +287,99 @@ public final class SeasonRepository {
             finally { c.setAutoCommit(true); }
         }
     }
-    /** 排名、公共资金奖励、终态同事务提交，重试不会重复奖励。 */
+    public record Prize(String event, UUID player, String commands) {}
+    public record Claim(Prize prize, UUID token) {}
+
+    private String eligible(String row) {
+        return row + ".state='PENDING' AND EXISTS (SELECT 1 FROM " + t("entries")
+                + " e WHERE e.event_id=" + row + ".event_id AND e.player=" + row + ".player AND e.state='RETURNED')"
+                + " AND NOT EXISTS (SELECT 1 FROM " + t("players") + " s WHERE s.player=" + row + ".player)"
+                + " AND NOT EXISTS (SELECT 1 FROM `" + db.t("guild_war_escrow") + "` w WHERE w.player_uuid=" + row + ".player)"
+                + " AND NOT EXISTS (SELECT 1 FROM `" + db.t("guild_war_origins") + "` o WHERE o.player_uuid=" + row + ".player)";
+    }
+
+    /** 只在返程完成、没有待恢复背包时发奖。按在线玩家批量查询，避免遍历离线积压。 */
+    public List<Prize> readyPrizes(List<UUID> online) throws SQLException {
+        List<Prize> result = new ArrayList<>();
+        for (int i = 0; i < online.size(); i += 500) {
+            var ids = online.subList(i, Math.min(i + 500, online.size()));
+            String sql = "SELECT q.event_id,q.player,q.batch_text FROM " + t("commands") + " q WHERE " + eligible("q")
+                    + " AND q.player IN (" + String.join(",", Collections.nCopies(ids.size(), "?")) + ")";
+            try (var c = db.source().getConnection(); var p = c.prepareStatement(sql)) {
+                for (int j = 0; j < ids.size(); j++) p.setString(j + 1, ids.get(j).toString());
+                try (var r = p.executeQuery()) {
+                    while (r.next()) result.add(new Prize(r.getString(1), UUID.fromString(r.getString(2)), r.getString(3)));
+                }
+            }
+        }
+        return result;
+    }
+
+    /** 原子认领并复查托管状态。旧回调必须携带本次令牌，不能释放其他子服的新认领。 */
+    public Claim claim(Prize prize) throws SQLException {
+        Claim claim = new Claim(prize, UUID.randomUUID());
+        String table = t("commands");
+        String sql = "UPDATE " + table + " SET state='PROCESSING',claim_id=?,claimed_at=?"
+                + " WHERE event_id=? AND player=? AND " + eligible(table);
+        try (var c = db.source().getConnection(); var p = c.prepareStatement(sql)) {
+            p.setString(1, claim.token().toString());
+            p.setLong(2, System.currentTimeMillis());
+            p.setString(3, prize.event());
+            p.setString(4, prize.player().toString());
+            return p.executeUpdate() == 1 ? claim : null;
+        }
+    }
+
+    /** 仅在还没有调用过外部命令时允许退回。 */
+    public boolean release(Claim claim) throws SQLException {
+        return resolve(claim, "UPDATE " + t("commands") + " SET state='PENDING',claim_id=NULL,claimed_at=NULL", null);
+    }
+
+    /** 命令被接受后移出队列。部分失败保留原始命令及失败行号，避免重放已成功的发放。 */
+    public boolean complete(Claim claim, List<Integer> failed) throws SQLException {
+        if (failed.isEmpty()) return resolve(claim, "DELETE FROM " + t("commands"), null);
+        return resolve(claim, "UPDATE " + t("commands") + " SET state='REVIEW',failed_lines=?", failed.toString());
+    }
+
+    private boolean resolve(Claim claim, String action, String failed) throws SQLException {
+        String sql = action + " WHERE event_id=? AND player=? AND state='PROCESSING' AND claim_id=?";
+        try (var c = db.source().getConnection(); var p = c.prepareStatement(sql)) {
+            int index = 1;
+            if (failed != null) p.setString(index++, failed);
+            p.setString(index++, claim.prize().event());
+            p.setString(index++, claim.prize().player().toString());
+            p.setString(index, claim.token().toString());
+            return p.executeUpdate() == 1;
+        }
+    }
+
+    private void enqueue(Connection c, String event, Map<UUID, String> commands) throws SQLException {
+        if (commands.isEmpty()) return;
+        try (var p = c.prepareStatement("INSERT INTO " + t("commands") + " (event_id,player,batch_text) VALUES (?,?,?)")) {
+            for (var item : commands.entrySet()) {
+                p.setString(1, event);
+                p.setString(2, item.getKey().toString());
+                p.setString(3, item.getValue());
+                p.addBatch();
+            }
+            p.executeBatch();
+        }
+    }
+
     public void finish(String id, List<SeasonBattle.Standing> ranks, Map<Integer,Long> rewards, boolean cancelled) throws SQLException {
+        finish(id, ranks, rewards, cancelled, Map.of());
+    }
+    /** 排名、公共资金、个人奖励队列与终态同事务提交，重试不会重复奖励。 */
+    public boolean finish(String id, List<SeasonBattle.Standing> ranks, Map<Integer,Long> rewards, boolean cancelled,
+                          Map<UUID, String> commands) throws SQLException {
         try(var c=db.source().getConnection()) {
             c.setAutoCommit(false);
             try {
                 try(var p=c.prepareStatement("UPDATE " + t("events") + " SET state=? WHERE id=? AND state NOT IN ('FINISHED','CANCELLED')")) {
                     p.setString(1,cancelled?"CANCELLED":"FINISHED"); p.setString(2,id);
-                    if(p.executeUpdate()!=1) { c.rollback(); return; }
+                    if(p.executeUpdate()!=1) { c.rollback(); return false; }
                 }
+                if (!cancelled) enqueue(c, id, commands);
                 if(!cancelled) for(var rank:ranks) {
                     long reward=rewards.getOrDefault(rank.rank(),0L);
                     try(var p=c.prepareStatement("INSERT INTO " + t("results") + " VALUES (?,?,?,?,?,?)")) {
@@ -303,6 +391,7 @@ public final class SeasonRepository {
                 }
                 try(var p=c.prepareStatement("DELETE FROM " + t("hosts") + " WHERE event_id=?")) { p.setString(1,id); p.executeUpdate(); }
                 c.commit();
+                return true;
             } catch(Exception e) { c.rollback(); throw e; }
         }
     }

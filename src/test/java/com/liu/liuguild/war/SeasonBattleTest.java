@@ -51,6 +51,16 @@ class SeasonBattleTest {
         assertTrue(battle.standings().stream().allMatch(row -> row.rank() == 1 && row.points() == 0));
     }
 
+    @Test void tiedTeamsShareRewardsAndSkippedRanksDoNotPay() {
+        SeasonBattle battle = battle(1);
+        battle.death(c, null, 2, 110);
+        battle.finishIfDue(1100);
+        var rewards = battle.commandRewards(battle.standings(),
+                java.util.Map.of(1, List.of("first"), 2, List.of("second"), 3, List.of("third")));
+        assertEquals(java.util.Map.of(a,"first",b,"first",c,"third"), rewards);
+        assertTrue(battle.commandRewards(battle.standings(), java.util.Map.of(2,List.of("second"))).isEmpty());
+    }
+
     @Test void insufficientPointsAreReusedDeterministically() {
         SeasonBattle battle = battle(2);
         assertEquals(0, battle.spawnIndex("a", 2));

@@ -16,7 +16,7 @@ war:
   # 第 2 个公会入队后的招募窗口；窗口内加入的公会全部纳入同一场
   match-gather-seconds: 10
   # 锁定参赛公会后，玩家点击接受/拒绝的窗口
-  match-accept-seconds: 10
+  match-accept-seconds: 15
   # 默认模式（未指定时使用）
   default-mode: match
   # 有玩家点击参与匹配时是否全服广播（含跨服广播；模式可单独覆盖）
@@ -35,7 +35,7 @@ war:
   # 最短仍会冻结 fast-start-min-prepare-seconds 秒；剩余在线成员可在开战后
   # fast-start-join-grace-seconds 秒内赶到并加入。
   fast-start: true
-  fast-start-min-prepare-seconds: 1
+  fast-start-min-prepare-seconds: 3
   fast-start-join-grace-seconds: 10
   # 开战后掉线可重连回战场的宽限（秒）；0 = 关闭
   reconnect-seconds: 90
@@ -90,10 +90,10 @@ war:
       win-player-money: 500.0
       lose-player-money: 100.0
       # 工会资金（点数）奖励；上调前请留意 daily-guild-funds-cap，避免单日刷过多
-      win-guild-funds: 800
-      lose-guild-funds: 100
+      win-guild-funds: 3000
+      lose-guild-funds: 600
       # 每个工会每天最多通过工会战获得的工会资金（0 = 不限）；模式可单独覆盖
-      daily-guild-funds-cap: 2000
+      daily-guild-funds-cap: 12000
       win-pass-xp: 500
       lose-pass-xp: 100
       pass-id: ""

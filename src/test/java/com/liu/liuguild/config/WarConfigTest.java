@@ -11,6 +11,52 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** 工会战配置解析的边界（默认模式大小写、时间表清洗、赛季倍率下限）。 */
 class WarConfigTest {
+    @Test
+    void seasonCommandsFromBundledModes() throws Exception {
+        String yaml = java.nio.file.Files.readString(java.nio.file.Path.of("src/main/resources/war-modes.yml"));
+        var global = war(java.nio.file.Files.readString(java.nio.file.Path.of("src/main/resources/war.yml")));
+        var settings = modes(yaml, global);
+        assertEquals(15, global.matchAcceptSeconds);
+        assertEquals(3, global.fastStartMinPrepareSeconds);
+        var match = settings.mode("match");
+        assertEquals(3000L, match.winGuildFunds);
+        assertEquals(600L, match.loseGuildFunds);
+        assertEquals(4 * match.winGuildFunds, match.dailyGuildFundsCap);
+        assertEquals(30, settings.mode("season").seasonRegistrationSeconds);
+        assertEquals(java.util.Map.of(1, 30000L, 2, 18000L, 3, 10000L), settings.mode("season").rankRewards);
+        var commands = settings.mode("season").copy().rankCommands;
+        assertEquals(List.of("lp user {player} permission set customcrops.giant_harvest.use true",
+                "ce item give {player} customcrops:giant_harvest_shears 1",
+                "ce item give {player} jiu:core 1"), commands.get(1));
+        assertEquals(List.of("ce item give {player} jiu:core 1"), commands.get(2));
+        assertEquals(List.of("ce item give {player} jiu:jiu 3"), commands.get(3));
+        assertEquals(3, commands.size());
+        assertTrue(settings.mode("match").rankCommands.isEmpty());
+    }
+
+    @Test
+    void rankCommandsIgnoreInvalidLinesAndCanBeCleared() throws Exception {
+        WarSettings base = war("""
+                war:
+                  defaults:
+                    season:
+                      rank-commands:
+                        '1': ['/give {player} diamond 1', '# skip', '', '/', "first\\nsecond"]
+                        '0': ['bad']
+                        invalid: ['bad']
+                """);
+        var settings = modes("""
+                modes:
+                  season:
+                    season:
+                      rank-commands: {}
+                  custom:
+                    season:
+                      melee: true
+                """, base);
+        assertTrue(settings.mode("season").rankCommands.isEmpty());
+        assertEquals(java.util.Map.of(1, List.of("give {player} diamond 1")), settings.mode("custom").rankCommands);
+    }
 
     private static WarSettings war(String yaml) throws Exception {
         YamlConfiguration c = new YamlConfiguration();
@@ -149,8 +195,8 @@ class WarConfigTest {
         WarSettings w = war("");
         WarMode season = modes("modes:\n  season: {}\n", w).mode("season");
         assertTrue(season.melee);
-        assertEquals(5000L, season.rankRewards.get(1));
-        assertEquals(1000L, season.rankRewards.get(3));
+        assertEquals(30000L, season.rankRewards.get(1));
+        assertEquals(10000L, season.rankRewards.get(3));
         assertFalse(modes("modes:\n  match: {}\n", w).mode("match").melee);
     }
 
